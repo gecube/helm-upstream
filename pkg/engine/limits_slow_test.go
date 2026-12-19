@@ -84,7 +84,7 @@ func TestSlowFunctionsMatchSprig(t *testing.T) {
 		b.ctx = context.Background()
 		orig := template.FuncMap(sprig.TxtFuncMap())
 		f := template.FuncMap(sprig.TxtFuncMap())
-		b.guardSlow(f, orig)
+		b.guardSlow(f)
 
 		r := rand.New(rand.NewSource(1))
 		alphabet := []rune("abxy \né")
@@ -104,14 +104,21 @@ func TestSlowFunctionsMatchSprig(t *testing.T) {
 			for _, name := range []string{"regexReplaceAll", "mustRegexReplaceAll", "regexReplaceAllLiteral", "mustRegexReplaceAllLiteral"} {
 				want, wp := call(t, orig[name], p, s, repl)
 				got, gp := call(t, f[name], p, s, repl)
-				if norm(want) != norm(got) || (wp == nil) != (gp == nil) {
+				if norm(want) != norm(got) || fmt.Sprint(wp) != fmt.Sprint(gp) {
 					t.Fatalf("%s(%q, %q, %q): want %q (panic %v), got %q (panic %v)", name, p, s, repl, want, wp, got, gp)
+				}
+			}
+			for _, name := range []string{"regexMatch", "mustRegexMatch", "regexFind", "mustRegexFind"} {
+				want, wp := call(t, orig[name], p, s)
+				got, gp := call(t, f[name], p, s)
+				if norm(want) != norm(got) || fmt.Sprint(wp) != fmt.Sprint(gp) {
+					t.Fatalf("%s(%q, %q): want %#v (panic %v), got %#v (panic %v)", name, p, s, want, wp, got, gp)
 				}
 			}
 			for _, name := range []string{"regexSplit", "mustRegexSplit", "regexFindAll", "mustRegexFindAll"} {
 				want, wp := call(t, orig[name], p, s, n)
 				got, gp := call(t, f[name], p, s, n)
-				if norm(want) != norm(got) || (wp == nil) != (gp == nil) {
+				if norm(want) != norm(got) || fmt.Sprint(wp) != fmt.Sprint(gp) {
 					t.Fatalf("%s(%q, %q, %d): want %#v (panic %v), got %#v (panic %v)", name, p, s, n, want, wp, got, gp)
 				}
 			}
@@ -159,9 +166,8 @@ func TestSlowFunctionsStopOnCancel(t *testing.T) {
 	cancel()
 	b := newBudget(nil)
 	b.ctx = ctx
-	orig := template.FuncMap(sprig.TxtFuncMap())
 	f := template.FuncMap(sprig.TxtFuncMap())
-	b.guardSlow(f, orig)
+	b.guardSlow(f)
 	long := strings.Repeat("x", 200000)
 	_, p := call(t, f["regexReplaceAll"], "(x*y)?", long, "")
 	if err, ok := p.(error); !ok || err != context.Canceled {

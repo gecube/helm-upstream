@@ -26,7 +26,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	template "helm.sh/helm/v4/internal/third_party/gotext"
+	"helm.sh/helm/v4/pkg/chart/common"
 )
 
 // ErrLimitExceeded is returned, wrapped, when a render goes over one of its Limits.
@@ -35,8 +35,9 @@ var ErrLimitExceeded = errors.New("render limit exceeded")
 // Limits bounds the memory and CPU a single render may use, so that a chart
 // cannot exhaust the process that renders it. A zero field means no limit.
 //
-// Time is bounded by the context passed to RenderWithContext: execution checks
-// it at every template node and before every function call.
+// Time is bounded by the context passed to RenderWithContext and by Timeout:
+// execution checks the context at every template node, before every function
+// call, and inside the functions whose time grows faster than their input.
 type Limits struct {
 	// MaxValueBytes is the largest string, list or map that a single template
 	// function may return, and the largest expanded size of a value that is
@@ -44,8 +45,8 @@ type Limits struct {
 	// arguments (until, repeat, indent, replace, ...) are refused before they
 	// allocate.
 	MaxValueBytes int64
-	// MaxRenderBytes is the total size of all function results and all output
-	// of one render, including include and tpl.
+	// MaxRenderBytes is the total size of all function results, parse trees
+	// and output of one render, including include and tpl.
 	MaxRenderBytes int64
 	// MaxComparisons is the number of element comparisons a single call of
 	// uniq, without or has may make.
@@ -62,7 +63,8 @@ type Limits struct {
 
 // DefaultLimits returns limits that leave ample room for real charts. Across
 // 23 widely used charts (gitlab, kube-prometheus-stack, airflow, mimir, ...)
-// the largest function result was 455 KiB and the largest render total 7 MiB.
+// the largest function result was 1.7 MiB and the largest render total
+// 34 MiB, including parse trees.
 func DefaultLimits() Limits {
 	return Limits{
 		MaxValueBytes:  16 << 20,
@@ -81,6 +83,13 @@ type budget struct {
 	used    int64
 	output  int64
 	limited bool
+
+	// regexps caches compiled patterns for the render: sprig compiles the
+	// pattern on every call, and charts call the same few patterns often.
+	regexps map[string]*compiledRegexp
+
+	// stack is reused by the walkers of this render.
+	stack []uintptr
 
 	// Experiment only: the largest function result and expanded value seen.
 	maxValue, maxExpanded int64
@@ -146,7 +155,7 @@ func mul(a, b int64) int64 {
 	return a * b
 }
 
-// writer charges everything written through it.
+// budgetWriter charges everything written through it.
 type budgetWriter struct {
 	w io.Writer
 	b *budget
@@ -196,35 +205,29 @@ func mapSize(n int, t reflect.Type) int64 {
 
 var errValueCyclic = errors.New("value references itself")
 
-type walkRef struct {
-	kind reflect.Kind
-	ptr  uintptr
-	len  int
+// expandWalker walks a value the way fmt and the encoders do, charging one
+// per value plus the printed length of strings and numbers, and once per
+// reference to a shared value. It refuses cycles, which would recurse
+// forever, and nesting deeper than MaxValueDepth.
+type expandWalker struct {
+	b     *budget
+	left  int64
+	stack []uintptr // maps and slices on the current path
 }
 
-// checkExpanded refuses values that reference themselves, nest deeper than
-// MaxValueDepth, or would expand to more than MaxValueBytes when printed or
-// serialized. A value shared by several references is charged once per
-// reference, as fmt and encoders expand it.
-func (b *budget) checkExpanded(what string, values ...any) error {
-	w := expandWalker{b: b, left: b.l.MaxValueBytes, path: map[walkRef]struct{}{}}
-	if w.left <= 0 {
+func (b *budget) newWalker() expandWalker {
+	w := expandWalker{b: b, left: b.l.MaxValueBytes, stack: b.stack[:0]}
+	if !b.limited || w.left <= 0 {
 		w.left = 1 << 62
 	}
-	start := w.left
-	for _, v := range values {
-		if err := w.walk(reflect.ValueOf(v), 0); err != nil {
-			return b.errorf("%s: %v", what, err)
-		}
-	}
-	b.maxExpanded = max(b.maxExpanded, start-w.left)
-	return nil
+	return w
 }
 
-type expandWalker struct {
-	b    *budget
-	left int64
-	path map[walkRef]struct{}
+func (w *expandWalker) used() int64 {
+	if !w.b.limited || w.b.l.MaxValueBytes <= 0 {
+		return (1 << 62) - w.left
+	}
+	return w.b.l.MaxValueBytes - w.left
 }
 
 func (w *expandWalker) take(n int64) error {
@@ -235,12 +238,89 @@ func (w *expandWalker) take(n int64) error {
 	return nil
 }
 
+func (w *expandWalker) push(p uintptr, depth int) error {
+	if d := w.b.l.MaxValueDepth; d > 0 && depth > d {
+		return fmt.Errorf("value is nested deeper than %d", d)
+	}
+	for _, q := range w.stack {
+		if q == p {
+			return errValueCyclic
+		}
+	}
+	w.stack = append(w.stack, p)
+	return nil
+}
+
+func (w *expandWalker) pop() { w.stack = w.stack[:len(w.stack)-1] }
+
+// walkAny handles the types template values have in practice without
+// reflection, and falls back to walk for the rest.
+func (w *expandWalker) walkAny(v any, depth int) error {
+	switch x := v.(type) {
+	case nil:
+		return w.take(1)
+	case string:
+		return w.take(1 + int64(len(x)))
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return w.take(25) // A list of numbers prints far more than one byte per element
+	case map[string]any:
+		return w.walkMap(x, depth)
+	case common.Values:
+		return w.walkMap(x, depth)
+	case []any:
+		if x == nil {
+			return w.take(1)
+		}
+		if err := w.push(reflect.ValueOf(x).Pointer()^uintptr(len(x)), depth); err != nil {
+			return err
+		}
+		defer w.pop()
+		if err := w.take(1); err != nil {
+			return err
+		}
+		for _, e := range x {
+			if err := w.walkAny(e, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return w.walk(reflect.ValueOf(v), depth)
+}
+
+func (w *expandWalker) walkMap(m map[string]any, depth int) error {
+	if m == nil {
+		return w.take(1)
+	}
+	if err := w.push(reflect.ValueOf(m).Pointer(), depth); err != nil {
+		return err
+	}
+	defer w.pop()
+	if err := w.take(1); err != nil {
+		return err
+	}
+	for k, e := range m {
+		if err := w.take(1 + int64(len(k))); err != nil {
+			return err
+		}
+		if err := w.walkAny(e, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *expandWalker) walk(v reflect.Value, depth int) error {
 	for v.Kind() == reflect.Interface && !v.IsNil() {
 		v = v.Elem()
 	}
-	if d := w.b.l.MaxValueDepth; d > 0 && depth > d {
-		return fmt.Errorf("value is nested deeper than %d", d)
+	if v.IsValid() && v.CanInterface() {
+		switch v.Kind() {
+		case reflect.Map, reflect.Slice:
+			if t := v.Type(); t == mapStringAny || t == sliceAny || t == valuesType {
+				return w.walkAny(v.Interface(), depth)
+			}
+		}
 	}
 	if err := w.take(1); err != nil {
 		return err
@@ -259,21 +339,29 @@ func (w *expandWalker) walk(v reflect.Value, depth int) error {
 		if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
 			return w.take(int64(v.Len()) * 2)
 		}
-		ref := walkRef{kind: v.Kind(), ptr: v.Pointer()}
+		p := v.Pointer()
 		if v.Kind() == reflect.Slice {
-			ref.len = v.Len()
+			p ^= uintptr(v.Len()) // A sub-slice shares the pointer, but not the length
 		}
-		if _, ok := w.path[ref]; ok {
-			return errValueCyclic
+		if err := w.push(p, depth); err != nil {
+			return err
 		}
-		w.path[ref] = struct{}{}
-		defer delete(w.path, ref)
+		defer w.pop()
 		return w.children(v, depth)
 	case reflect.Array, reflect.Struct:
+		if d := w.b.l.MaxValueDepth; d > 0 && depth > d {
+			return fmt.Errorf("value is nested deeper than %d", d)
+		}
 		return w.children(v, depth)
 	}
 	return nil
 }
+
+var (
+	mapStringAny = reflect.TypeFor[map[string]any]()
+	sliceAny     = reflect.TypeFor[[]any]()
+	valuesType   = reflect.TypeFor[common.Values]()
+)
 
 func (w *expandWalker) children(v reflect.Value, depth int) error {
 	switch v.Kind() {
@@ -308,11 +396,68 @@ func (w *expandWalker) children(v reflect.Value, depth int) error {
 	return nil
 }
 
+// scalar reports whether printing v cannot recurse.
+func scalar(v any) bool {
+	switch v.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return true
+	}
+	return false
+}
+
+// checkPrinted vets the values an action prints (the PrintCheck hook).
+func (b *budget) checkPrinted(values ...any) error {
+	if len(values) == 1 && scalar(values[0]) {
+		if s, ok := values[0].(string); ok && b.limited {
+			return b.size("print", int64(len(s)))
+		}
+		return nil
+	}
+	return b.checkExpanded("print", values...)
+}
+
+// checkExpanded refuses values that reference themselves, nest deeper than
+// MaxValueDepth, or, with limits, would expand to more than MaxValueBytes
+// when printed or serialized.
+func (b *budget) checkExpanded(what string, values ...any) error {
+	w := b.newWalker()
+	defer func() { b.stack = w.stack[:0] }()
+	for _, v := range values {
+		if err := w.walkAny(v, 0); err != nil {
+			return b.errorf("%s: %v", what, err)
+		}
+	}
+	b.maxExpanded = max(b.maxExpanded, w.used())
+	return nil
+}
+
+// checkExpandedArgs is checkExpanded for call arguments.
+func (b *budget) checkExpandedArgs(what string, args []reflect.Value) (int64, error) {
+	w := b.newWalker()
+	defer func() { b.stack = w.stack[:0] }()
+	for _, a := range args {
+		var err error
+		if a.CanInterface() {
+			err = w.walkAny(a.Interface(), 0)
+		} else {
+			err = w.walk(a, 0)
+		}
+		if err != nil {
+			return 0, b.errorf("%s: %v", what, err)
+		}
+	}
+	n := w.used()
+	b.maxExpanded = max(b.maxExpanded, n)
+	return n, nil
+}
+
 // listLen returns the length of a list argument, or 0.
-func listLen(v any) int64 {
-	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
-		return int64(rv.Len())
+func listLen(v reflect.Value) int64 {
+	for v.Kind() == reflect.Interface && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
+		return int64(v.Len())
 	}
 	return 0
 }
@@ -325,25 +470,14 @@ func countParts(s, sep string) int64 {
 	return int64(strings.Count(s, sep)) + 1
 }
 
-// fmtSize estimates the length of fmt.Sprintf(format, args...): the format,
-// every explicit width and precision, and the expanded size of the arguments
-// once per verb that uses them.
-func (b *budget) fmtSize(what, format string, args []any) (int64, error) {
-	if err := b.checkExpanded(what, args...); err != nil {
-		return 0, err
-	}
-	argSize := int64(0)
-	for _, a := range args {
-		w := expandWalker{b: b, left: 1 << 62, path: map[walkRef]struct{}{}}
-		_ = w.walk(reflect.ValueOf(a), 0)
-		argSize = max(argSize, (1<<62)-w.left)
-	}
-	size := int64(len(format))
+// fmtWidths sums the explicit widths and precisions in a fmt format, and
+// counts its verbs.
+func fmtWidths(format string) (widths, verbs int64) {
 	for i := 0; i < len(format); i++ {
 		if format[i] != '%' {
 			continue
 		}
-		size += argSize + 1
+		verbs++
 		num := int64(0)
 		for i++; i < len(format); i++ {
 			c := format[i]
@@ -351,302 +485,219 @@ func (b *budget) fmtSize(what, format string, args []any) (int64, error) {
 				num = min(num*10+int64(c-'0'), 1<<40)
 				continue
 			}
+			widths += min(num, 1_000_000) // fmt refuses widths above 1e6
+			num = 0
 			if c == '.' || c == '[' || c == ']' || c == '*' || c == '+' || c == '-' || c == '#' || c == ' ' {
-				size += min(num, 1_000_000) // fmt refuses widths above 1e6
-				num = 0
 				continue
 			}
-			size += min(num, 1_000_000)
 			break
 		}
 	}
-	return size, nil
+	return widths, verbs
 }
 
-// guard replaces the functions whose cost follows from their arguments with
-// versions that refuse oversized calls before doing the work, then wraps
-// every function so that its result is charged to the render.
-func (b *budget) guard(f template.FuncMap) {
-	orig := maps2(f)
-	b.guardSlow(f, orig)
-	if !b.limited {
-		b.guardRecursive(f, orig)
-		return
+// recursive are the functions, including builtins, that walk a value the way
+// fmt or an encoder does. Printing a value that references itself, or one
+// nested deeply enough, overflows the stack and kills the process, so these
+// are checked even without Limits.
+var recursive = map[string]bool{
+	"print": true, "println": true, "printf": true, "html": true, "js": true, "urlquery": true,
+	"toString": true, "toStrings": true, "cat": true, "quote": true, "squote": true, "sortAlpha": true, "join": true,
+	"toJson": true, "mustToJson": true, "toPrettyJson": true, "mustToPrettyJson": true, "toRawJson": true, "mustToRawJson": true,
+	"toPrettyRawJson": true, "mustToPrettyRawJson": true, "toYaml": true, "mustToYaml": true, "toYamlPretty": true,
+	"toToml": true, "mustToToml": true, "deepCopy": true, "mustDeepCopy": true,
+}
+
+func argInt(args []reflect.Value, i int) (int64, bool) {
+	if i >= len(args) {
+		return 0, false
 	}
-	call := func(name string, args ...any) []reflect.Value {
-		fv := reflect.ValueOf(orig[name])
-		in := make([]reflect.Value, len(args))
-		for i, a := range args {
-			if a == nil {
-				in[i] = reflect.Zero(fv.Type().In(min(i, fv.Type().NumIn()-1)))
-				continue
-			}
-			in[i] = reflect.ValueOf(a)
-		}
-		return fv.Call(in)
+	switch args[i].Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return args[i].Int(), true
 	}
-	check := func(err error) {
+	return 0, false
+}
+
+func argString(args []reflect.Value, i int) (string, bool) {
+	if i >= len(args) || args[i].Kind() != reflect.String {
+		return "", false
+	}
+	return args[i].String(), true
+}
+
+// before is the CallCheck hook that runs before every template function.
+// The functions whose result size follows from their arguments are refused
+// before they allocate.
+func (b *budget) before(name string, args []reflect.Value) error {
+	if recursive[name] {
+		n, err := b.checkExpandedArgs(name, args)
 		if err != nil {
-			panic(err)
+			return err
 		}
-	}
-	// Size known from integer arguments.
-	if _, ok := orig["until"]; ok {
-		f["until"] = func(n int) []int {
-			check(b.size("until", mul(int64(max(n, 0)), 8)))
-			return call("until", n)[0].Interface().([]int)
+		if !b.limited {
+			return nil
 		}
-	}
-	if _, ok := orig["untilStep"]; ok {
-		f["untilStep"] = func(start, stop, step int) []int {
-			if step != 0 {
-				n := (int64(stop) - int64(start)) / int64(step)
-				check(b.size("untilStep", mul(max(n, 0), 8)))
+		switch name {
+		case "printf":
+			if format, ok := argString(args, 0); ok {
+				widths, verbs := fmtWidths(format)
+				return b.size(name, int64(len(format))+widths+mul(verbs, n))
 			}
-			return call("untilStep", start, stop, step)[0].Interface().([]int)
-		}
-	}
-	if _, ok := orig["seq"]; ok {
-		f["seq"] = func(p ...int) string {
-			var n int64
-			switch len(p) {
-			case 1:
-				n = int64(p[0])
-			case 2:
-				n = int64(p[1]) - int64(p[0])
-			case 3:
-				if p[1] != 0 {
-					n = (int64(p[2]) - int64(p[0])) / int64(p[1])
-				}
-			}
-			if n < 0 {
-				n = -n
-			}
-			check(b.size("seq", mul(n, 21)))
-			in := make([]reflect.Value, len(p))
-			for i := range p {
-				in[i] = reflect.ValueOf(p[i])
-			}
-			return reflect.ValueOf(orig["seq"]).Call(in)[0].String()
-		}
-	}
-	if _, ok := orig["repeat"]; ok {
-		f["repeat"] = func(count int, s string) string {
-			check(b.size("repeat", mul(int64(max(count, 0)), int64(len(s)))))
-			return strings.Repeat(s, max(count, 0))
-		}
-	}
-	for _, name := range []string{"indent", "nindent"} {
-		if _, ok := orig[name]; ok {
-			f[name] = func(spaces int, s string) string {
-				lines := int64(strings.Count(s, "\n")) + 2
-				check(b.size(name, mul(int64(max(spaces, 0)), lines)+int64(len(s))))
-				return call(name, spaces, s)[0].String()
+		case "join":
+			if sep, ok := argString(args, 0); ok && len(args) > 1 {
+				return b.size(name, n+mul(listLen(args[1]), int64(len(sep))))
 			}
 		}
+		return nil
 	}
-	for _, name := range []string{"randAlphaNum", "randAlpha", "randNumeric", "randAscii"} {
-		if _, ok := orig[name]; ok {
-			f[name] = func(n int) string {
-				check(b.size(name, int64(n)))
-				return call(name, n)[0].String()
+	if !b.limited {
+		return nil
+	}
+	switch name {
+	case "until":
+		if n, ok := argInt(args, 0); ok {
+			return b.size(name, mul(max(n, 0), 8))
+		}
+	case "untilStep":
+		start, ok1 := argInt(args, 0)
+		stop, ok2 := argInt(args, 1)
+		step, ok3 := argInt(args, 2)
+		if ok1 && ok2 && ok3 && step != 0 {
+			return b.size(name, mul(max((stop-start)/step, 0), 8))
+		}
+	case "seq":
+		var p []int64
+		for i := range args {
+			if v, ok := argInt(args, i); ok {
+				p = append(p, v)
 			}
 		}
-	}
-	if _, ok := orig["randBytes"]; ok {
-		f["randBytes"] = func(n int) (string, error) {
-			check(b.size("randBytes", mul(int64(max(n, 0)), 2)))
-			out := call("randBytes", n)
-			err, _ := out[1].Interface().(error)
-			return out[0].String(), err
+		var n int64
+		switch len(p) {
+		case 1:
+			n = p[0]
+		case 2:
+			n = p[1] - p[0]
+		case 3:
+			if p[1] != 0 {
+				n = (p[2] - p[0]) / p[1]
+			}
 		}
-	}
-	// Size is the product of two arguments.
-	if _, ok := orig["replace"]; ok {
-		f["replace"] = func(old, new, s string) string {
+		return b.size(name, mul(max(n, -n), 21))
+	case "repeat":
+		count, ok1 := argInt(args, 0)
+		s, ok2 := argString(args, 1)
+		if ok1 && ok2 {
+			return b.size(name, mul(max(count, 0), int64(len(s))))
+		}
+	case "indent", "nindent":
+		spaces, ok1 := argInt(args, 0)
+		s, ok2 := argString(args, 1)
+		if ok1 && ok2 {
+			lines := int64(strings.Count(s, "\n")) + 2
+			return b.size(name, mul(max(spaces, 0), lines)+int64(len(s)))
+		}
+	case "randAlphaNum", "randAlpha", "randNumeric", "randAscii":
+		if n, ok := argInt(args, 0); ok {
+			return b.size(name, n)
+		}
+	case "randBytes":
+		if n, ok := argInt(args, 0); ok {
+			return b.size(name, mul(max(n, 0), 2))
+		}
+	case "replace":
+		old, ok1 := argString(args, 0)
+		repl, ok2 := argString(args, 1)
+		s, ok3 := argString(args, 2)
+		if ok1 && ok2 && ok3 {
 			n := countParts(s, old)
 			if old == "" {
 				n++
 			}
-			check(b.size("replace", int64(len(s))+mul(n, int64(max(len(new)-len(old), 0)))))
-			return strings.ReplaceAll(s, old, new)
+			return b.size(name, int64(len(s))+mul(n, int64(max(len(repl)-len(old), 0))))
 		}
-	}
-	if _, ok := orig["wrapWith"]; ok {
-		f["wrapWith"] = func(n int, sep, s string) string {
-			check(b.size("wrapWith", int64(len(s))+mul(int64(len(s))/int64(max(n, 1))+1, int64(len(sep)))))
-			return call("wrapWith", n, sep, s)[0].String()
+	case "wrapWith":
+		n, ok1 := argInt(args, 0)
+		sep, ok2 := argString(args, 1)
+		s, ok3 := argString(args, 2)
+		if ok1 && ok2 && ok3 {
+			return b.size(name, int64(len(s))+mul(int64(len(s))/max(n, 1)+1, int64(len(sep))))
 		}
-	}
-	// Pieces of a string: one list element per piece.
-	for _, name := range []string{"split", "splitList"} {
-		if _, ok := orig[name]; ok {
-			fv := reflect.ValueOf(orig[name])
-			f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-				check(b.size(name, mul(countParts(in[1].String(), in[0].String()), 32)))
-				return fv.Call(in)
-			}).Interface()
+	case "split", "splitList":
+		sep, ok1 := argString(args, 0)
+		s, ok2 := argString(args, 1)
+		if ok1 && ok2 {
+			return b.size(name, mul(countParts(s, sep), 32))
 		}
-	}
-	if _, ok := orig["splitn"]; ok {
-		f["splitn"] = func(sep string, n int, s string) map[string]string {
+	case "splitn":
+		sep, ok1 := argString(args, 0)
+		n, ok2 := argInt(args, 1)
+		s, ok3 := argString(args, 2)
+		if ok1 && ok2 && ok3 {
 			parts := countParts(s, sep)
 			if n >= 0 {
-				parts = min(parts, int64(n))
+				parts = min(parts, n)
 			}
-			check(b.size("splitn", mul(parts, 64)))
-			return call("splitn", sep, n, s)[0].Interface().(map[string]string)
+			return b.size(name, mul(parts, 64))
 		}
-	}
-	// Lists built from several lists.
-	for _, name := range []string{"concat"} {
-		if _, ok := orig[name]; ok {
-			f[name] = func(lists ...any) any {
-				var n int64
-				for _, l := range lists {
-					n += listLen(l)
-				}
-				check(b.size(name, mul(n, 16)))
-				return call(name, lists...)[0].Interface()
-			}
+	case "concat":
+		var n int64
+		for _, a := range args {
+			n += listLen(a)
 		}
+		return b.size(name, mul(n, 16))
 	}
-	b.guardRecursive(f, orig)
-	if _, ok := orig["join"]; ok {
-		f["join"] = func(sep string, v any) string {
-			check(b.checkExpanded("join", v))
-			check(b.size("join", mul(listLen(v), int64(len(sep)))))
-			return call("join", sep, v)[0].String()
-		}
-	}
-	f["printf"] = func(format string, args ...any) string {
-		n, err := b.fmtSize("printf", format, args)
-		check(err)
-		check(b.size("printf", n))
-		return fmt.Sprintf(format, args...)
-	}
-	b.chargeResults(f)
+	return nil
 }
 
-// guardRecursive wraps the functions that walk a value recursively: it refuses
-// cycles and deep nesting, which would overflow the stack and kill the process,
-// and, with limits, expansion of shared references.
-func (b *budget) guardRecursive(f, orig template.FuncMap) {
-	check := func(err error) {
-		if err != nil {
-			panic(err)
+// after is the CallCheck hook that runs after every template function when
+// limits are set: it holds the result to MaxValueBytes and charges it.
+func (b *budget) after(name string, args []reflect.Value, result reflect.Value) error {
+	var n int64
+	switch name {
+	case "include", "tpl":
+		return nil // their output is charged by the writer
+	case "set":
+		// Returns the map it was given, with one more key.
+		if k, ok := argString(args, 1); ok {
+			n = 64 + int64(len(k))
 		}
+	case "unset", "get", "hasKey", "dig", "first", "last", "default", "coalesce", "ternary", "index", "slice":
+		// Return their argument or part of it.
+	case "fromJson", "mustFromJson", "fromJsonArray", "fromYaml", "fromYamlArray", "fromToml":
+		// Decoded values take several times the size of their text.
+		if s, ok := argString(args, 0); ok {
+			n = 8 * int64(len(s))
+		}
+	case "deepCopy", "mustDeepCopy":
+		w := b.newWalker()
+		w.left = 1 << 62
+		if len(args) > 0 && args[0].CanInterface() {
+			_ = w.walkAny(args[0].Interface(), 0)
+		}
+		n = 2 * ((1 << 62) - w.left)
+	case "merge", "mustMerge", "mergeOverwrite", "mustMergeOverwrite":
+		// Return the map they were given, with the keys of the others.
+		for _, a := range args[min(1, len(args)):] {
+			n += valueSize(a)
+		}
+	default:
+		n = valueSize(result)
 	}
-	for _, name := range []string{
-		"toString", "toStrings", "cat", "quote", "squote", "sortAlpha",
-		"toJson", "mustToJson", "toPrettyJson", "mustToPrettyJson", "toRawJson", "mustToRawJson",
-		"toPrettyRawJson", "mustToPrettyRawJson", "toYaml", "mustToYaml", "toYamlPretty",
-		"toToml", "mustToToml", "deepCopy", "mustDeepCopy",
-		"print", "println", "html", "js", "urlquery",
-	} {
-		fn, ok := orig[name]
-		if !ok {
-			fn, ok = builtinOverrides[name]
-		}
-		if !ok {
-			continue
-		}
-		fv := reflect.ValueOf(fn)
-		f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-			args := make([]any, 0, len(in))
-			for i, v := range in {
-				if fv.Type().IsVariadic() && i == len(in)-1 {
-					for j := 0; j < v.Len(); j++ {
-						args = append(args, v.Index(j).Interface())
-					}
-					continue
-				}
-				args = append(args, v.Interface())
-			}
-			check(b.checkExpanded(name, args...))
-			if fv.Type().IsVariadic() {
-				return fv.CallSlice(in)
-			}
-			return fv.Call(in)
-		}).Interface()
+	b.maxValue = max(b.maxValue, n)
+	if err := b.size(name, n); err != nil {
+		return err
 	}
-	if _, ok := f["printf"]; !ok {
-		f["printf"] = func(format string, args ...any) string {
-			check(b.checkExpanded("printf", args...))
-			return fmt.Sprintf(format, args...)
-		}
-	}
+	return b.charge(name, n)
 }
 
-// chargeResults wraps every function so that its result is checked against
-// MaxValueBytes and charged to the render.
-func (b *budget) chargeResults(f template.FuncMap) {
-	check := func(err error) {
-		if err != nil {
-			panic(err)
-		}
+// callChecks returns the CallCheck hooks for this render.
+func (b *budget) callChecks() (func(string, []reflect.Value) error, func(string, []reflect.Value, reflect.Value) error) {
+	if !b.limited {
+		return b.before, nil
 	}
-	for name, fn := range f {
-		if name == "include" || name == "tpl" {
-			continue // their output is charged by the writer
-		}
-		fv := reflect.ValueOf(fn)
-		if fv.Kind() != reflect.Func || fv.Type().NumOut() == 0 {
-			continue
-		}
-		f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-			var out []reflect.Value
-			if fv.Type().IsVariadic() {
-				out = fv.CallSlice(in)
-			} else {
-				out = fv.Call(in)
-			}
-			var n int64
-			switch name {
-			case "set":
-				// Returns the map it was given, with one more key.
-				n = 64 + int64(in[1].Len())
-			case "unset", "get", "hasKey", "dig", "first", "last", "default", "coalesce", "ternary", "index", "slice":
-				// Return their argument or part of it.
-			case "fromJson", "mustFromJson", "fromJsonArray", "fromYaml", "fromYamlArray", "fromToml":
-				// Decoded values take several times the size of their text.
-				n = 8 * int64(in[0].Len())
-			case "deepCopy", "mustDeepCopy":
-				w := expandWalker{b: b, left: 1 << 62, path: map[walkRef]struct{}{}}
-				_ = w.walk(in[0], 0)
-				n = 2 * ((1 << 62) - w.left)
-			case "merge", "mustMerge", "mergeOverwrite", "mustMergeOverwrite":
-				// Return the map they were given, with the keys of the others.
-				for j := 0; j < in[1].Len(); j++ {
-					n += valueSize(in[1].Index(j))
-				}
-			default:
-				n = valueSize(out[0])
-			}
-			b.maxValue = max(b.maxValue, n)
-			check(b.size(name, n))
-			check(b.charge(name, n))
-			return out
-		}).Interface()
-	}
-}
-
-// builtinOverrides re-implements text/template builtins that print their
-// arguments, so that they go through the same checks as the functions above.
-var builtinOverrides = map[string]any{
-	"print":    fmt.Sprint,
-	"println":  fmt.Sprintln,
-	"html":     template.HTMLEscaper,
-	"js":       template.JSEscaper,
-	"urlquery": template.URLQueryEscaper,
-}
-
-func maps2(f template.FuncMap) template.FuncMap {
-	c := make(template.FuncMap, len(f))
-	for k, v := range f {
-		c[k] = v
-	}
-	return c
+	return b.before, b.after
 }
 
 // parseCost approximates the memory of parsing text: a parse tree takes

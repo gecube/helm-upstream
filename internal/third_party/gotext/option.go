@@ -6,7 +6,10 @@
 
 package gotext
 
-import "strings"
+import (
+	"reflect"
+	"strings"
+)
 
 // missingKeyAction defines how to respond to indexing a map with a key that is not present.
 type missingKeyAction int
@@ -20,6 +23,23 @@ const (
 type option struct {
 	missingKey missingKeyAction
 	printCheck func(...any) error // print-check: vets each value before an action prints it; nil if unset
+	callCheck  callCheck          // call-check: vets each function call; zero if unset
+}
+
+// callCheck holds the functions set by CallCheck.
+type callCheck struct {
+	before func(name string, args []reflect.Value) error
+	after  func(name string, args []reflect.Value, result reflect.Value) error
+}
+
+// CallCheck sets functions that are called around every call of a template
+// function, including builtins but not methods of the data: before with the
+// function's name and arguments, after with its result. An error from either
+// stops execution like an error returned by the function. Either may be nil.
+func (t *Template) CallCheck(before func(name string, args []reflect.Value) error, after func(name string, args []reflect.Value, result reflect.Value) error) *Template {
+	t.init()
+	t.option.callCheck = callCheck{before: before, after: after}
+	return t
 }
 
 // PrintCheck sets a function that is called with every value before an action prints it. If it

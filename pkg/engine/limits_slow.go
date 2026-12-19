@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"regexp"
 	"regexp/syntax"
+	"strconv"
 	"strings"
 
 	template "helm.sh/helm/v4/internal/third_party/gotext"
@@ -32,37 +33,89 @@ import (
 // regular expression functions that find every match (each search may scan
 // to the end of the string, so the total is quadratic) and the list
 // functions that compare elements pairwise. They are replaced with versions
-// that behave the same but check the context as they go.
+// that return the same results but check the context as they go.
+//
+// The regular expression functions also share compiled patterns within a
+// render: sprig compiles the pattern on every call.
 
 var (
 	// regexSearchCost bounds len(s) × program size for one search, which
-	// cannot be interrupted: about a second in the worst case.
-	regexSearchCost int64 = 2_000_000_000
+	// cannot be interrupted: about 70 ms (measured 3.6 ns per unit). The
+	// largest in 23 widely used charts was 27,965.
+	regexSearchCost int64 = 20_000_000
 	// regexQuickCost is the len(s)² × program size below which finding every
-	// match cannot take long, so the functions run unchanged.
+	// match cannot take long, so it is done without the checks.
 	regexQuickCost int64 = 100_000_000
 )
 
-// regexProgSize returns the number of instructions of the compiled pattern,
-// or -1 if it does not compile (the original function reports that).
-func regexProgSize(pattern string) int64 {
-	re, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil {
-		return -1
+type compiledRegexp struct {
+	re    *regexp.Regexp
+	err   error
+	insts int64
+}
+
+// regexp compiles pattern once per render.
+func (b *budget) regexp(pattern string) *compiledRegexp {
+	if c, ok := b.regexps[pattern]; ok {
+		return c
 	}
-	prog, err := syntax.Compile(re.Simplify())
-	if err != nil {
-		return -1
+	c := &compiledRegexp{insts: -1}
+	c.re, c.err = regexp.Compile(pattern)
+	if c.err == nil {
+		if re, err := syntax.Parse(pattern, syntax.Perl); err == nil {
+			if prog, err := syntax.Compile(re.Simplify()); err == nil {
+				c.insts = int64(len(prog.Inst))
+			}
+		}
 	}
-	return int64(len(prog.Inst))
+	if b.regexps == nil {
+		b.regexps = map[string]*compiledRegexp{}
+	}
+	b.regexps[pattern] = c
+	return c
+}
+
+// mustRegexp is regexp.MustCompile: it panics with the same message.
+func (b *budget) mustRegexp(name, pattern, s string) *regexp.Regexp {
+	c := b.regexp(pattern)
+	if c.err != nil {
+		q := strconv.Quote(pattern)
+		if strconv.CanBackquote(pattern) {
+			q = "`" + pattern + "`"
+		}
+		panic(`regexp: Compile(` + q + `): ` + c.err.Error())
+	}
+	b.searchCost(name, c, s)
+	return c.re
+}
+
+// searchCost refuses, with limits, a single search that would take too long.
+func (b *budget) searchCost(name string, c *compiledRegexp, s string) {
+	if RegexStatsHook != nil {
+		RegexStatsHook(name, c.re.String(), len(s), c.insts)
+	}
+	if !b.limited || c.insts < 0 {
+		return
+	}
+	if cost := mul(int64(len(s)), c.insts); cost < 0 || cost > regexSearchCost {
+		panic(b.errorf("%s: a %d-byte string with a %d-instruction pattern is too slow to search", name, len(s), c.insts))
+	}
+}
+
+// slowAll reports whether finding every match may take long or build a
+// result larger than worstOut.
+func (b *budget) slowAll(c *compiledRegexp, s string, worstOut int64) bool {
+	n := int64(len(s))
+	quick := mul(mul(n, n), max(c.insts, 1))
+	return quick < 0 || quick > regexQuickCost || (b.l.MaxValueBytes > 0 && worstOut > b.l.MaxValueBytes)
 }
 
 type stopMatches struct{ err error }
 
-// eachMatch calls fn for every match of re in s, in the order and with the
-// rules of the Regexp *All* methods, and stops after limit matches if limit
-// is not negative. It checks the context between matches. It returns the
-// result of re.ReplaceAllStringFunc(s, fn) when all matches were visited.
+// eachMatch returns re.ReplaceAllStringFunc(s, fn), which visits the matches
+// in the order and with the rules of the Regexp *All* methods, checking the
+// context between matches. It stops after limit matches if limit is not
+// negative, and then reports complete as false.
 func (b *budget) eachMatch(re *regexp.Regexp, s string, limit int, fn func(m string) (string, error)) (out string, complete bool) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -94,100 +147,150 @@ func (b *budget) eachMatch(re *regexp.Regexp, s string, limit int, fn func(m str
 	return out, true
 }
 
-// regexNeedsCare reports whether finding every match of pattern in s may
-// take long or build a large result, and refuses a single search that would
-// take too long.
-func (b *budget) regexNeedsCare(name, pattern, s string, worstOut int64) bool {
-	m := regexProgSize(pattern)
-	if m < 0 {
-		return false
+// replaceAll is ReplaceAllString or, with literal, ReplaceAllLiteralString.
+func (b *budget) replaceAll(name string, re *regexp.Regexp, c *compiledRegexp, s, repl string, literal bool) string {
+	refs := int64(0)
+	worst := int64(len(s)) + mul(int64(len(s))+1, int64(len(repl)))
+	if !literal {
+		refs = int64(strings.Count(repl, "$"))
+		worst += mul(mul(int64(len(s))+1, refs), int64(len(s)))
 	}
-	n := int64(len(s))
-	if c := mul(n, m); b.limited && (c < 0 || c > regexSearchCost) {
-		panic(b.errorf("%s: a %d-byte string with a %d-instruction pattern is too slow to search", name, n, m))
+	if !b.slowAll(c, s, worst) {
+		if literal {
+			return re.ReplaceAllLiteralString(s, repl)
+		}
+		return re.ReplaceAllString(s, repl)
 	}
-	quick := mul(mul(n, n), m)
-	return quick < 0 || quick > regexQuickCost || (b.l.MaxValueBytes > 0 && worstOut > b.l.MaxValueBytes)
+	size := int64(len(s))
+	out, _ := b.eachMatch(re, s, -1, func(m string) (string, error) {
+		size += int64(len(repl)) + refs*int64(len(m)) - int64(len(m))
+		if err := b.size(name, size); err != nil {
+			return "", err
+		}
+		if literal {
+			return repl, nil
+		}
+		return m, nil
+	})
+	if literal {
+		return out // the same iteration as ReplaceAllLiteralString
+	}
+	return re.ReplaceAllString(s, repl)
 }
 
-// guardSlow installs the cooperative versions. They are used with or
-// without Limits: they only add cancellation, and with Limits, size checks.
-func (b *budget) guardSlow(f, orig template.FuncMap) {
-	for _, name := range []string{"regexReplaceAll", "mustRegexReplaceAll", "regexReplaceAllLiteral", "mustRegexReplaceAllLiteral"} {
-		if _, ok := orig[name]; !ok {
-			continue
+// visitAll walks the matches that FindAllString(s, n) or Split(s, n) would
+// find, checking the context, before they are collected.
+func (b *budget) visitAll(name string, re *regexp.Regexp, c *compiledRegexp, s string, n int) {
+	if !b.slowAll(c, s, mul(int64(len(s))+1, 32)) {
+		return
+	}
+	var size int64
+	b.eachMatch(re, s, n, func(m string) (string, error) {
+		size += 32 + int64(len(m))
+		return m, b.size(name, size)
+	})
+}
+
+// guardSlow installs the replacements. They are used with or without
+// Limits: they only add cancellation, the shared compiled patterns and, with
+// Limits, size checks. They follow sprig's implementations
+// (github.com/Masterminds/sprig/v3, regex.go and list.go).
+func (b *budget) guardSlow(f template.FuncMap) {
+	has := func(name string) bool { _, ok := f[name]; return ok }
+	if has("regexMatch") {
+		f["regexMatch"] = func(regex, s string) bool {
+			c := b.regexp(regex)
+			if c.err != nil {
+				return false
+			}
+			b.searchCost("regexMatch", c, s)
+			return c.re.MatchString(s)
 		}
-		literal := strings.HasSuffix(name, "Literal")
-		run := func(regex, s, repl string) (string, error) {
-			worst := int64(len(s)) + mul(int64(len(s))+1, int64(len(repl)))
-			refs := int64(0)
-			if !literal {
-				refs = int64(strings.Count(repl, "$"))
-				worst += mul(mul(int64(len(s))+1, refs), int64(len(s)))
+	}
+	if has("mustRegexMatch") {
+		f["mustRegexMatch"] = func(regex, s string) (bool, error) {
+			c := b.regexp(regex)
+			if c.err != nil {
+				return false, c.err
 			}
-			if !b.regexNeedsCare(name, regex, s, worst) {
-				return "", errUseOriginal
-			}
-			re, err := regexp.Compile(regex)
-			if err != nil {
-				return "", errUseOriginal
-			}
-			size := int64(len(s))
-			out, _ := b.eachMatch(re, s, -1, func(m string) (string, error) {
-				size += int64(len(repl)) + refs*int64(len(m)) - int64(len(m))
-				if err := b.size(name, size); err != nil {
-					return "", err
-				}
-				if literal {
-					return repl, nil
-				}
-				return m, nil
-			})
-			if literal {
-				return out, nil // ReplaceAllLiteralString(s, repl) visits the same matches
-			}
-			return re.ReplaceAllString(s, repl), nil
+			b.searchCost("mustRegexMatch", c, s)
+			return c.re.MatchString(s), nil
 		}
-		fv := reflect.ValueOf(orig[name])
-		if strings.HasPrefix(name, "must") {
-			f[name] = func(regex, s, repl string) (string, error) {
-				if out, err := run(regex, s, repl); err != errUseOriginal {
-					return out, err
-				}
-				res := fv.Call([]reflect.Value{reflect.ValueOf(regex), reflect.ValueOf(s), reflect.ValueOf(repl)})
-				err, _ := res[1].Interface().(error)
-				return res[0].String(), err
+	}
+	if has("regexFind") {
+		f["regexFind"] = func(regex, s string) string {
+			return b.mustRegexp("regexFind", regex, s).FindString(s)
+		}
+	}
+	if has("mustRegexFind") {
+		f["mustRegexFind"] = func(regex, s string) (string, error) {
+			c := b.regexp(regex)
+			if c.err != nil {
+				return "", c.err
 			}
-		} else {
+			b.searchCost("mustRegexFind", c, s)
+			return c.re.FindString(s), nil
+		}
+	}
+	if has("regexFindAll") {
+		f["regexFindAll"] = func(regex, s string, n int) []string {
+			re := b.mustRegexp("regexFindAll", regex, s)
+			b.visitAll("regexFindAll", re, b.regexp(regex), s, n)
+			return re.FindAllString(s, n)
+		}
+	}
+	if has("mustRegexFindAll") {
+		f["mustRegexFindAll"] = func(regex, s string, n int) ([]string, error) {
+			c := b.regexp(regex)
+			if c.err != nil {
+				return []string{}, c.err
+			}
+			b.searchCost("mustRegexFindAll", c, s)
+			b.visitAll("mustRegexFindAll", c.re, c, s, n)
+			return c.re.FindAllString(s, n), nil
+		}
+	}
+	if has("regexSplit") {
+		f["regexSplit"] = func(regex, s string, n int) []string {
+			re := b.mustRegexp("regexSplit", regex, s)
+			b.visitAll("regexSplit", re, b.regexp(regex), s, n)
+			return re.Split(s, n)
+		}
+	}
+	if has("mustRegexSplit") {
+		f["mustRegexSplit"] = func(regex, s string, n int) ([]string, error) {
+			c := b.regexp(regex)
+			if c.err != nil {
+				return []string{}, c.err
+			}
+			b.searchCost("mustRegexSplit", c, s)
+			b.visitAll("mustRegexSplit", c.re, c, s, n)
+			return c.re.Split(s, n), nil
+		}
+	}
+	for _, literal := range []bool{false, true} {
+		name := "regexReplaceAll"
+		if literal {
+			name += "Literal"
+		}
+		if has(name) {
 			f[name] = func(regex, s, repl string) string {
-				if out, err := run(regex, s, repl); err != errUseOriginal {
-					return out
+				re := b.mustRegexp(name, regex, s)
+				return b.replaceAll(name, re, b.regexp(regex), s, repl, literal)
+			}
+		}
+		if mustName := "must" + strings.ToUpper(name[:1]) + name[1:]; has(mustName) {
+			f[mustName] = func(regex, s, repl string) (string, error) {
+				c := b.regexp(regex)
+				if c.err != nil {
+					return "", c.err
 				}
-				return fv.Call([]reflect.Value{reflect.ValueOf(regex), reflect.ValueOf(s), reflect.ValueOf(repl)})[0].String()
+				b.searchCost(mustName, c, s)
+				return b.replaceAll(mustName, c.re, c, s, repl, literal), nil
 			}
 		}
 	}
-	for _, name := range []string{"regexSplit", "mustRegexSplit", "regexFindAll", "mustRegexFindAll"} {
-		if _, ok := orig[name]; !ok {
-			continue
-		}
-		fv := reflect.ValueOf(orig[name])
-		f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-			regex, s, n := in[0].String(), in[1].String(), int(in[2].Int())
-			worst := mul(int64(len(s))+1, 32)
-			if b.regexNeedsCare(name, regex, s, worst) {
-				if re, err := regexp.Compile(regex); err == nil {
-					var size int64
-					b.eachMatch(re, s, n, func(m string) (string, error) {
-						size += 32 + int64(len(m))
-						return m, b.size(name, size)
-					})
-				}
-			}
-			return fv.Call(in)
-		}).Interface()
-	}
-	if _, ok := orig["uniq"]; ok {
+	if has("uniq") {
 		f["uniq"] = func(list any) []any {
 			l, err := b.mustUniq(list)
 			if err != nil {
@@ -196,10 +299,10 @@ func (b *budget) guardSlow(f, orig template.FuncMap) {
 			return l
 		}
 	}
-	if _, ok := orig["mustUniq"]; ok {
+	if has("mustUniq") {
 		f["mustUniq"] = b.mustUniq
 	}
-	if _, ok := orig["without"]; ok {
+	if has("without") {
 		f["without"] = func(list any, omit ...any) []any {
 			l, err := b.mustWithout(list, omit...)
 			if err != nil {
@@ -208,10 +311,10 @@ func (b *budget) guardSlow(f, orig template.FuncMap) {
 			return l
 		}
 	}
-	if _, ok := orig["mustWithout"]; ok {
+	if has("mustWithout") {
 		f["mustWithout"] = b.mustWithout
 	}
-	if _, ok := orig["has"]; ok {
+	if has("has") {
 		f["has"] = func(needle, haystack any) bool {
 			l, err := b.mustHas(needle, haystack)
 			if err != nil {
@@ -220,12 +323,13 @@ func (b *budget) guardSlow(f, orig template.FuncMap) {
 			return l
 		}
 	}
-	if _, ok := orig["mustHas"]; ok {
+	if has("mustHas") {
 		f["mustHas"] = b.mustHas
 	}
 }
 
-var errUseOriginal = fmt.Errorf("use the original function")
+// RegexStatsHook is experiment only: it receives every regex function call.
+var RegexStatsHook func(name, pattern string, inputLen int, insts int64)
 
 // equal is reflect.DeepEqual that checks the context and counts comparisons.
 func (b *budget) equal(x, y any, n *int64) bool {
@@ -247,9 +351,6 @@ func (b *budget) inList(haystack []any, needle any, n *int64) bool {
 	}
 	return false
 }
-
-// mustUniq, mustWithout and mustHas follow sprig's implementations
-// (github.com/Masterminds/sprig/v3, list.go), adding the checks in equal.
 
 func (b *budget) mustUniq(list any) ([]any, error) {
 	tp := reflect.TypeOf(list).Kind()

@@ -308,7 +308,7 @@ func (e Engine) initFunMap(ctx context.Context, t *template.Template, b *budget)
 	maps.Copy(funcMap, template.FuncMap(e.CustomTemplateFuncs))
 
 	{
-		b.guard(funcMap)
+		b.guardSlow(funcMap)
 	}
 	t.Funcs(funcMap)
 }
@@ -336,7 +336,8 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 	t := template.New("gotpl")
 	// Refuse to print values that reference themselves (fmt would recurse until
 	// the stack overflows, which kills the process) or that expand beyond the limits.
-	t.PrintCheck(func(v ...any) error { return b.checkExpanded("print", v...) })
+	t.PrintCheck(b.checkPrinted)
+	t.CallCheck(b.callChecks())
 	if e.Strict {
 		t.Option("missingkey=error")
 	} else {
