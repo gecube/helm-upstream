@@ -17,10 +17,10 @@ limitations under the License.
 package engine
 
 import (
+	template "helm.sh/helm/v4/internal/third_party/gotext"
 	"math"
 	"strings"
 	"testing"
-	"text/template"
 	"time"
 
 	"github.com/stretchr/testify/assert"

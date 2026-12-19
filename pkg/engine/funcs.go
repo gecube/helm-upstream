@@ -26,11 +26,12 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/BurntSushi/toml"
+
 	"github.com/Masterminds/sprig/v3"
+	template "helm.sh/helm/v4/internal/third_party/gotext"
 	"sigs.k8s.io/yaml"
 	goYaml "sigs.k8s.io/yaml/goyaml.v3"
 )
@@ -49,7 +50,7 @@ import (
 // These are late-bound in Engine.Render().  The
 // version included in the FuncMap is a placeholder.
 func funcMap() template.FuncMap {
-	f := sprig.TxtFuncMap()
+	f := template.FuncMap(sprig.TxtFuncMap())
 	delete(f, "env")
 	delete(f, "expandenv")
 

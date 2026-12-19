@@ -136,6 +136,9 @@ type Configuration struct {
 	// CustomTemplateFuncs is defined by users to provide custom template funcs
 	CustomTemplateFuncs template.FuncMap
 
+	// RenderLimits bounds the memory and CPU of one render. Nil means no limits.
+	RenderLimits *engine.Limits
+
 	// HookOutputFunc called with container name and returns and expects writer that will receive the log output.
 	HookOutputFunc func(namespace, pod, container string) io.Writer
 
@@ -305,12 +308,14 @@ func (cfg *Configuration) renderResources(ctx context.Context, ch *chart.Chart, 
 		e := engine.New(restConfig)
 		e.EnableDNS = enableDNS
 		e.CustomTemplateFuncs = cfg.CustomTemplateFuncs
+		e.Limits = cfg.RenderLimits
 
 		files, err2 = e.RenderWithContext(ctx, ch, values)
 	} else {
 		var e engine.Engine
 		e.EnableDNS = enableDNS
 		e.CustomTemplateFuncs = cfg.CustomTemplateFuncs
+		e.Limits = cfg.RenderLimits
 
 		files, err2 = e.RenderWithContext(ctx, ch, values)
 	}

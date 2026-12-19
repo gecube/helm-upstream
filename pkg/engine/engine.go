@@ -27,10 +27,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"text/template"
+	texttemplate "text/template"
 
 	"k8s.io/client-go/rest"
 
+	template "helm.sh/helm/v4/internal/third_party/gotext"
 	ci "helm.sh/helm/v4/pkg/chart"
 	"helm.sh/helm/v4/pkg/chart/common"
 )
@@ -47,7 +48,10 @@ type Engine struct {
 	// EnableDNS tells the engine to allow DNS lookups when rendering templates
 	EnableDNS bool
 	// CustomTemplateFuncs is defined by users to provide custom template funcs
-	CustomTemplateFuncs template.FuncMap
+	CustomTemplateFuncs texttemplate.FuncMap
+	// Limits bounds the memory and CPU one render may use. Nil means no limits;
+	// see DefaultLimits.
+	Limits *Limits
 }
 
 // New creates a new instance of Engine using the passed in rest config.
@@ -171,7 +175,7 @@ func warnWrap(warn string) string {
 
 // 'include' needs to be defined in the scope of a 'tpl' template as
 // well as regular file-loaded templates.
-func includeFun(ctx context.Context, t *template.Template, includedNames map[string]int) func(string, any) (string, error) {
+func includeFun(ctx context.Context, t *template.Template, includedNames map[string]int, b *budget) func(string, any) (string, error) {
 	return func(name string, data any) (string, error) {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -187,7 +191,7 @@ func includeFun(ctx context.Context, t *template.Template, includedNames map[str
 		} else {
 			includedNames[name] = 1
 		}
-		err := t.ExecuteTemplate(&buf, name, data)
+		err := t.ExecuteTemplateContext(ctx, b.writer(&buf), name, data)
 		includedNames[name]--
 		return buf.String(), err
 	}
@@ -195,9 +199,12 @@ func includeFun(ctx context.Context, t *template.Template, includedNames map[str
 
 // As does 'tpl', so that nested calls to 'tpl' see the templates
 // defined by their enclosing contexts.
-func tplFun(ctx context.Context, parent *template.Template, includedNames map[string]int, strict bool) func(string, any) (string, error) {
+func tplFun(ctx context.Context, parent *template.Template, includedNames map[string]int, strict bool, b *budget) func(string, any) (string, error) {
 	return func(tpl string, vals any) (string, error) {
 		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := b.chargeParse("tpl", tpl, true); err != nil {
 			return "", err
 		}
 		t, err := parent.Clone()
@@ -217,8 +224,8 @@ func tplFun(ctx context.Context, parent *template.Template, includedNames map[st
 		// Re-inject 'include' so that it can close over our clone of t;
 		// this lets any 'define's inside tpl be 'include'd.
 		t.Funcs(template.FuncMap{
-			"include": includeFun(ctx, t, includedNames),
-			"tpl":     tplFun(ctx, t, includedNames, strict),
+			"include": includeFun(ctx, t, includedNames, b),
+			"tpl":     tplFun(ctx, t, includedNames, strict, b),
 		})
 
 		// We need a .New template, as template text which is just blanks
@@ -233,7 +240,7 @@ func tplFun(ctx context.Context, parent *template.Template, includedNames map[st
 		}
 
 		var buf strings.Builder
-		if err := t.Execute(&buf, vals); err != nil {
+		if err := t.ExecuteContext(ctx, b.writer(&buf), vals); err != nil {
 			return "", fmt.Errorf("error during tpl function execution for %q: %w", tpl, err)
 		}
 
@@ -243,13 +250,13 @@ func tplFun(ctx context.Context, parent *template.Template, includedNames map[st
 }
 
 // initFunMap creates the Engine's FuncMap and adds context-specific functions.
-func (e Engine) initFunMap(ctx context.Context, t *template.Template) {
+func (e Engine) initFunMap(ctx context.Context, t *template.Template, b *budget) {
 	funcMap := funcMap()
 	includedNames := make(map[string]int)
 
 	// Add the template-rendering functions here so we can close over t.
-	funcMap["include"] = includeFun(ctx, t, includedNames)
-	funcMap["tpl"] = tplFun(ctx, t, includedNames, e.Strict)
+	funcMap["include"] = includeFun(ctx, t, includedNames, b)
+	funcMap["tpl"] = tplFun(ctx, t, includedNames, e.Strict, b)
 
 	// Add the `required` function here so we can use lintMode
 	funcMap["required"] = func(warn string, val any) (any, error) {
@@ -298,8 +305,11 @@ func (e Engine) initFunMap(ctx context.Context, t *template.Template) {
 	}
 
 	// Set custom template funcs
-	maps.Copy(funcMap, e.CustomTemplateFuncs)
+	maps.Copy(funcMap, template.FuncMap(e.CustomTemplateFuncs))
 
+	{
+		b.guard(funcMap)
+	}
 	t.Funcs(funcMap)
 }
 
@@ -317,7 +327,16 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 			err = fmt.Errorf("rendering template failed: %v", r)
 		}
 	}()
+	b := newBudget(e.Limits)
+	if e.Limits != nil && e.Limits.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, e.Limits.Timeout)
+		defer cancel()
+	}
 	t := template.New("gotpl")
+	// Refuse to print values that reference themselves (fmt would recurse until
+	// the stack overflows, which kills the process) or that expand beyond the limits.
+	t.PrintCheck(func(v ...any) error { return b.checkExpanded("print", v...) })
 	if e.Strict {
 		t.Option("missingkey=error")
 	} else {
@@ -326,7 +345,7 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		t.Option("missingkey=zero")
 	}
 
-	e.initFunMap(ctx, t)
+	e.initFunMap(ctx, t, b)
 
 	// We want to parse the templates in a predictable order. The order favors
 	// higher-level (in file system) templates over deeply nested templates.
@@ -334,6 +353,9 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 
 	for _, filename := range keys {
 		r := tpls[filename]
+		if err := b.chargeParse("parse "+filename, r.tpl, false); err != nil {
+			return map[string]string{}, err
+		}
 		if _, err := t.New(filename).Parse(r.tpl); err != nil {
 			return map[string]string{}, cleanupParseError(filename, err)
 		}
@@ -355,7 +377,7 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		vals := tpls[filename].vals
 		vals["Template"] = common.Values{"Name": filename, "BasePath": tpls[filename].basePath}
 		var buf strings.Builder
-		if err := t.ExecuteTemplate(&buf, filename, vals); err != nil {
+		if err := t.ExecuteTemplateContext(ctx, b.writer(&buf), filename, vals); err != nil {
 			return map[string]string{}, reformatExecErrorMsg(filename, err)
 		}
 
@@ -365,6 +387,9 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		rendered[filename] = strings.ReplaceAll(buf.String(), "<no value>", "")
 	}
 
+	if StatsHook != nil {
+		StatsHook(b.used, b.maxValue, b.maxExpanded)
+	}
 	return rendered, nil
 }
 

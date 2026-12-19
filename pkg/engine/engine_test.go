@@ -20,11 +20,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	texttemplate "text/template"
+
 	"path"
 	"strings"
 	"sync"
 	"testing"
-	"text/template"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1277,7 +1278,7 @@ func TestRenderCustomTemplateFuncs(t *testing.T) {
 	}
 
 	// Define a custom template function "exclaim" that appends "!!!" to a string and override "upper" function
-	customFuncs := template.FuncMap{
+	customFuncs := texttemplate.FuncMap{
 		"exclaim": func(input string) string {
 			return input + "!!!"
 		},
@@ -1447,7 +1448,7 @@ func TestRenderWithContextCancellation(t *testing.T) {
 			}
 
 			e := new(Engine)
-			e.CustomTemplateFuncs = template.FuncMap{
+			e.CustomTemplateFuncs = texttemplate.FuncMap{
 				"cancel": func() string {
 					if tt.wantErr {
 						cancel()
@@ -1487,7 +1488,7 @@ func TestRenderWithContextCancelledBetweenFiles(t *testing.T) {
 	// files can stop the second one.
 	calls := 0
 	e := new(Engine)
-	e.CustomTemplateFuncs = template.FuncMap{
+	e.CustomTemplateFuncs = texttemplate.FuncMap{
 		"cancel": func() string {
 			calls++
 			cancel()
