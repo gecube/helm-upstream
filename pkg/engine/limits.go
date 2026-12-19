@@ -17,11 +17,11 @@ limitations under the License.
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,6 +76,7 @@ func DefaultLimits() Limits {
 
 // budget tracks one render against its Limits.
 type budget struct {
+	ctx     context.Context
 	l       Limits
 	used    int64
 	output  int64
@@ -324,29 +325,6 @@ func countParts(s, sep string) int64 {
 	return int64(strings.Count(s, sep)) + 1
 }
 
-// regexMatches counts the matches of re in s without allocating per match,
-// and returns their count and total length.
-func regexMatches(re *regexp.Regexp, s string, limit int64) (n, total int64) {
-	for pos := 0; pos <= len(s); {
-		loc := re.FindStringIndex(s[pos:])
-		if loc == nil {
-			break
-		}
-		n++
-		total += int64(loc[1] - loc[0])
-		if limit >= 0 && n > limit {
-			break
-		}
-		if loc[1] > loc[0] {
-			pos += loc[1]
-			continue
-		}
-		_, w := utf8.DecodeRuneInString(s[pos+loc[1]:])
-		pos += loc[1] + max(w, 1)
-	}
-	return n, total
-}
-
 // fmtSize estimates the length of fmt.Sprintf(format, args...): the format,
 // every explicit width and precision, and the expanded size of the arguments
 // once per verb that uses them.
@@ -390,6 +368,7 @@ func (b *budget) fmtSize(what, format string, args []any) (int64, error) {
 // every function so that its result is charged to the render.
 func (b *budget) guard(f template.FuncMap) {
 	orig := maps2(f)
+	b.guardSlow(f, orig)
 	if !b.limited {
 		b.guardRecursive(f, orig)
 		return
@@ -493,37 +472,6 @@ func (b *budget) guard(f template.FuncMap) {
 			return strings.ReplaceAll(s, old, new)
 		}
 	}
-	for _, name := range []string{"regexReplaceAll", "regexReplaceAllLiteral", "mustRegexReplaceAll", "mustRegexReplaceAllLiteral"} {
-		if _, ok := orig[name]; ok {
-			must := strings.HasPrefix(name, "must")
-			guardRe := func(regex, s, repl string) {
-				re, err := regexp.Compile(regex)
-				if err != nil {
-					return // the original reports it
-				}
-				limit := int64(-1)
-				if b.l.MaxValueBytes > 0 {
-					limit = b.l.MaxValueBytes
-				}
-				n, total := regexMatches(re, s, limit)
-				refs := int64(strings.Count(repl, "$"))
-				check(b.size(name, int64(len(s))+mul(n, int64(len(repl)))+mul(refs, total)))
-			}
-			if must {
-				f[name] = func(regex, s, repl string) (string, error) {
-					guardRe(regex, s, repl)
-					out := call(name, regex, s, repl)
-					err, _ := out[1].Interface().(error)
-					return out[0].String(), err
-				}
-			} else {
-				f[name] = func(regex, s, repl string) string {
-					guardRe(regex, s, repl)
-					return call(name, regex, s, repl)[0].String()
-				}
-			}
-		}
-	}
 	if _, ok := orig["wrapWith"]; ok {
 		f["wrapWith"] = func(n int, sep, s string) string {
 			check(b.size("wrapWith", int64(len(s))+mul(int64(len(s))/int64(max(n, 1))+1, int64(len(sep)))))
@@ -548,44 +496,6 @@ func (b *budget) guard(f template.FuncMap) {
 			}
 			check(b.size("splitn", mul(parts, 64)))
 			return call("splitn", sep, n, s)[0].Interface().(map[string]string)
-		}
-	}
-	for _, name := range []string{"regexSplit", "mustRegexSplit", "regexFindAll", "mustRegexFindAll"} {
-		if _, ok := orig[name]; ok {
-			fv := reflect.ValueOf(orig[name])
-			f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-				if re, err := regexp.Compile(in[0].String()); err == nil {
-					limit := in[2].Int()
-					n, _ := regexMatches(re, in[1].String(), limit)
-					check(b.size(name, mul(n+1, 32)))
-				}
-				return fv.Call(in)
-			}).Interface()
-		}
-	}
-	// Quadratic list functions.
-	for _, name := range []string{"uniq", "mustUniq"} {
-		if _, ok := orig[name]; ok {
-			fv := reflect.ValueOf(orig[name])
-			f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-				n := listLen(in[0].Interface())
-				if c := b.l.MaxComparisons; c > 0 && mul(n, n) > c {
-					panic(b.errorf("%s of %d elements needs more than %d comparisons", name, n, c))
-				}
-				return fv.Call(in)
-			}).Interface()
-		}
-	}
-	for _, name := range []string{"without", "mustWithout"} {
-		if _, ok := orig[name]; ok {
-			fv := reflect.ValueOf(orig[name])
-			f[name] = reflect.MakeFunc(fv.Type(), func(in []reflect.Value) []reflect.Value {
-				n := listLen(in[0].Interface())
-				if c := b.l.MaxComparisons; c > 0 && mul(n, int64(in[1].Len())) > c {
-					panic(b.errorf("%s needs more than %d comparisons", name, c))
-				}
-				return fv.CallSlice(in)
-			}).Interface()
 		}
 	}
 	// Lists built from several lists.

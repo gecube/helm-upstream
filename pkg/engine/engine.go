@@ -345,6 +345,7 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		t.Option("missingkey=zero")
 	}
 
+	b.ctx = ctx
 	e.initFunMap(ctx, t, b)
 
 	// We want to parse the templates in a predictable order. The order favors
