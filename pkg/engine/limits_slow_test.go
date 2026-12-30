@@ -26,7 +26,7 @@ import (
 
 	"github.com/Masterminds/sprig/v3"
 
-	template "helm.sh/helm/v4/internal/third_party/gotext"
+	"heckel.io/text/template"
 )
 
 func call(t *testing.T, fn any, args ...any) (out []any, panicked any) {

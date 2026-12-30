@@ -31,7 +31,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/Masterminds/sprig/v3"
-	template "helm.sh/helm/v4/internal/third_party/gotext"
+	"heckel.io/text/template"
 	"sigs.k8s.io/yaml"
 	goYaml "sigs.k8s.io/yaml/goyaml.v3"
 )

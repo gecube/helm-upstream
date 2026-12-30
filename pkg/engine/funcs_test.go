@@ -17,7 +17,6 @@ limitations under the License.
 package engine
 
 import (
-	template "helm.sh/helm/v4/internal/third_party/gotext"
 	"math"
 	"strings"
 	"testing"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"heckel.io/text/template"
 )
 
 func TestFuncs(t *testing.T) {

@@ -38,6 +38,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/term v0.48.0
 	golang.org/x/text v0.44.0
+	heckel.io/text/template v0.1.0
 	k8s.io/api v0.37.2
 	k8s.io/apiextensions-apiserver v0.37.2
 	k8s.io/apimachinery v0.37.2
@@ -186,3 +187,5 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
+
+replace heckel.io/text/template => github.com/gecube/template/text v0.1.1-0.20261230141735-2be5274dafac

@@ -31,7 +31,7 @@ import (
 
 	"k8s.io/client-go/rest"
 
-	template "helm.sh/helm/v4/internal/third_party/gotext"
+	"heckel.io/text/template"
 	ci "helm.sh/helm/v4/pkg/chart"
 	"helm.sh/helm/v4/pkg/chart/common"
 )
@@ -380,6 +380,11 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		vals["Template"] = common.Values{"Name": filename, "BasePath": tpls[filename].basePath}
 		var buf strings.Builder
 		if err := t.ExecuteTemplateContext(ctx, b.writer(&buf), filename, vals); err != nil {
+			if _, ok := errors.AsType[template.ExecError](err); !ok && (ctx.Err() != nil || errors.Is(err, ErrLimitExceeded)) {
+				// The executor returns context and write errors as they are; say
+				// which file it was.
+				return map[string]string{}, fmt.Errorf("template: %s: %w", filename, err)
+			}
 			return map[string]string{}, reformatExecErrorMsg(filename, err)
 		}
 

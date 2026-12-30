@@ -24,7 +24,7 @@ import (
 	"strconv"
 	"strings"
 
-	template "helm.sh/helm/v4/internal/third_party/gotext"
+	"heckel.io/text/template"
 )
 
 // Template execution checks the context only between nodes and function
