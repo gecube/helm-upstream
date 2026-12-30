@@ -27,8 +27,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"text/template"
+	texttemplate "text/template"
 
+	"heckel.io/text/template"
 	"k8s.io/client-go/rest"
 
 	ci "helm.sh/helm/v4/pkg/chart"
@@ -47,7 +48,7 @@ type Engine struct {
 	// EnableDNS tells the engine to allow DNS lookups when rendering templates
 	EnableDNS bool
 	// CustomTemplateFuncs is defined by users to provide custom template funcs
-	CustomTemplateFuncs template.FuncMap
+	CustomTemplateFuncs texttemplate.FuncMap
 }
 
 // New creates a new instance of Engine using the passed in rest config.
@@ -187,7 +188,7 @@ func includeFun(ctx context.Context, t *template.Template, includedNames map[str
 		} else {
 			includedNames[name] = 1
 		}
-		err := t.ExecuteTemplate(&buf, name, data)
+		err := t.ExecuteTemplateContext(ctx, &buf, name, data)
 		includedNames[name]--
 		return buf.String(), err
 	}
@@ -233,7 +234,7 @@ func tplFun(ctx context.Context, parent *template.Template, includedNames map[st
 		}
 
 		var buf strings.Builder
-		if err := t.Execute(&buf, vals); err != nil {
+		if err := t.ExecuteContext(ctx, &buf, vals); err != nil {
 			return "", fmt.Errorf("error during tpl function execution for %q: %w", tpl, err)
 		}
 
@@ -300,7 +301,7 @@ func (e Engine) initFunMap(ctx context.Context, t *template.Template) {
 	// Set custom template funcs
 	maps.Copy(funcMap, e.CustomTemplateFuncs)
 
-	t.Funcs(funcMap)
+	t.Funcs(template.FuncMap(funcMap))
 }
 
 // render takes a map of templates/values and renders them.
@@ -355,7 +356,11 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		vals := tpls[filename].vals
 		vals["Template"] = common.Values{"Name": filename, "BasePath": tpls[filename].basePath}
 		var buf strings.Builder
-		if err := t.ExecuteTemplate(&buf, filename, vals); err != nil {
+		if err := t.ExecuteTemplateContext(ctx, &buf, filename, vals); err != nil {
+			if _, ok := errors.AsType[template.ExecError](err); !ok && ctx.Err() != nil {
+				// The executor returns the bare context error; say which file it was.
+				return map[string]string{}, fmt.Errorf("template: %s: %w", filename, err)
+			}
 			return map[string]string{}, reformatExecErrorMsg(filename, err)
 		}
 

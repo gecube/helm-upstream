@@ -1427,6 +1427,22 @@ func TestRenderWithContextCancellation(t *testing.T) {
 			tpl:     `{{ cancel }}{{ range until 1000000 }}{{ include "helper" $ }}{{ end }}`,
 			wantErr: true,
 		},
+		{
+			// Runs for more than ten seconds and succeeds if it is not interrupted.
+			name:    "loop without function calls after cancel",
+			tpl:     `{{ cancel }}{{ range 1000 }}{{ range 1000 }}{{ range 1000 }}{{ end }}{{ end }}{{ end }}`,
+			wantErr: true,
+		},
+		{
+			name:    "loop inside include after cancel",
+			tpl:     `{{ define "loop" }}{{ cancel }}{{ range 1000 }}{{ range 1000 }}{{ range 1000 }}{{ end }}{{ end }}{{ end }}{{ end }}{{ include "loop" . }}`,
+			wantErr: true,
+		},
+		{
+			name:    "loop inside tpl after cancel",
+			tpl:     `{{ tpl "{{ cancel }}{{ range 1000 }}{{ range 1000 }}{{ range 1000 }}{{ end }}{{ end }}{{ end }}" . }}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1464,6 +1480,9 @@ func TestRenderWithContextCancellation(t *testing.T) {
 			}
 			require.ErrorIs(t, err, context.Canceled)
 			assert.Empty(t, out)
+			if !tt.cancelFirst {
+				assert.ErrorContains(t, err, "ctx/templates/manifest", "the error must name the template")
+			}
 		})
 	}
 }
