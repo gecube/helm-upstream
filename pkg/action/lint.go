@@ -26,6 +26,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/v2/lint"
 	"helm.sh/helm/v4/pkg/chart/v2/lint/support"
 	chartutil "helm.sh/helm/v4/pkg/chart/v2/util"
+	"helm.sh/helm/v4/pkg/engine"
 )
 
 // Lint is the action for checking that the semantics of a chart are well-formed.
@@ -38,6 +39,8 @@ type Lint struct {
 	Quiet                bool
 	SkipSchemaValidation bool
 	KubeVersion          *common.KubeVersion
+	// RenderLimits bounds the memory and CPU of one render. Nil means no limits.
+	RenderLimits *engine.Limits
 }
 
 // LintResult is the result of Lint
@@ -60,7 +63,7 @@ func (l *Lint) Run(paths []string, vals map[string]any) *LintResult {
 	}
 	result := &LintResult{}
 	for _, path := range paths {
-		linter, err := lintChart(path, vals, l.Namespace, l.KubeVersion, l.SkipSchemaValidation)
+		linter, err := lintChart(path, vals, l.Namespace, l.KubeVersion, l.SkipSchemaValidation, l.RenderLimits)
 		if err != nil {
 			result.Errors = append(result.Errors, err)
 			continue
@@ -87,7 +90,7 @@ func HasWarningsOrErrors(result *LintResult) bool {
 	return len(result.Errors) > 0
 }
 
-func lintChart(path string, vals map[string]any, namespace string, kubeVersion *common.KubeVersion, skipSchemaValidation bool) (support.Linter, error) {
+func lintChart(path string, vals map[string]any, namespace string, kubeVersion *common.KubeVersion, skipSchemaValidation bool, renderLimits *engine.Limits) (support.Linter, error) {
 	var chartPath string
 	linter := support.Linter{}
 
@@ -132,5 +135,6 @@ func lintChart(path string, vals map[string]any, namespace string, kubeVersion *
 		namespace,
 		lint.WithKubeVersion(kubeVersion),
 		lint.WithSkipSchemaValidation(skipSchemaValidation),
+		lint.WithRenderLimits(renderLimits),
 	), nil
 }

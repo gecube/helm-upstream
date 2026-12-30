@@ -80,6 +80,11 @@ func newLintCmd(out io.Writer) *cobra.Command {
 			}
 
 			client.Namespace = settings.Namespace()
+			limits, err := renderLimits(settings)
+			if err != nil {
+				return err
+			}
+			client.RenderLimits = limits
 			vals, err := valueOpts.MergeValues(getter.All(settings))
 			if err != nil {
 				return err

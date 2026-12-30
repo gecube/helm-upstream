@@ -262,6 +262,7 @@ func newUpgradeCmd(cfg *action.Configuration, out io.Writer) *cobra.Command {
 			}()
 
 			rel, err := client.RunWithContext(ctx, args[0], ch, vals)
+			err = explainRenderLimit(err)
 			if err != nil {
 				return fmt.Errorf("UPGRADE FAILED: %w", err)
 			}

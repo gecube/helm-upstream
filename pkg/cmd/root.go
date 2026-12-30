@@ -83,6 +83,8 @@ Environment variables:
 | $HELM_KUBETLS_SERVER_NAME          | set the server name used to validate the Kubernetes API server certificate                                 |
 | $HELM_BURST_LIMIT                  | set the default burst limit in the case the server contains many CRDs (default 100, -1 to disable)         |
 | $HELM_QPS                          | set the Queries Per Second in cases where a high number of calls exceed the option for higher burst values |
+| $HELM_MAX_RENDER_MEMORY            | set about how much memory rendering a chart may take (default 256Mi, 0 to disable)                         |
+| $HELM_RENDER_TIMEOUT               | set how long rendering a chart may take (default 5m, 0 to disable)                                         |
 | $HELM_COLOR                        | set color output mode. Allowed values: never, always, auto (default: auto)                                 |
 | $NO_COLOR                          | set to any non-empty value to disable all colored output (overrides $HELM_COLOR)                           |
 | $SOURCE_DATE_EPOCH                 | set a Unix timestamp for reproducible chart archives                                                       |
@@ -199,6 +201,12 @@ func newRootCmdWithConfig(actionConfig *action.Configuration, out io.Writer, arg
 		return nil, fmt.Errorf("invalid color mode %q: must be one of: never, auto, always", settings.ColorMode)
 	}
 
+	limits, err := renderLimits(settings)
+	if err != nil {
+		return nil, err
+	}
+	actionConfig.RenderLimits = limits
+
 	// Configure color output based on ColorMode setting
 	configureColorOutput(settings)
 
@@ -213,7 +221,7 @@ func newRootCmdWithConfig(actionConfig *action.Configuration, out io.Writer, arg
 	})
 
 	// Setup shell completion for the namespace flag
-	err := cmd.RegisterFlagCompletionFunc("namespace", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+	err = cmd.RegisterFlagCompletionFunc("namespace", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		if client, err := actionConfig.KubernetesClientSet(); err == nil {
 			// Choose a long enough timeout that the user notices something is not working
 			// but short enough that the user is not made to wait very long

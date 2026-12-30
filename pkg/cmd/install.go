@@ -354,6 +354,7 @@ func runInstall(args []string, client *action.Install, valueOpts *values.Options
 	}()
 
 	ri, err := client.RunWithContext(ctx, chartRequested, vals)
+	err = explainRenderLimit(err)
 	rel, rerr := releaserToV1Release(ri)
 	if rerr != nil {
 		return nil, rerr

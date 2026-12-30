@@ -22,11 +22,13 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common"
 	"helm.sh/helm/v4/pkg/chart/v2/lint/rules"
 	"helm.sh/helm/v4/pkg/chart/v2/lint/support"
+	"helm.sh/helm/v4/pkg/engine"
 )
 
 type linterOptions struct {
 	KubeVersion          *common.KubeVersion
 	SkipSchemaValidation bool
+	RenderLimits         *engine.Limits
 }
 
 type LinterOption func(lo *linterOptions)
@@ -40,6 +42,13 @@ func WithKubeVersion(kubeVersion *common.KubeVersion) LinterOption {
 func WithSkipSchemaValidation(skipSchemaValidation bool) LinterOption {
 	return func(lo *linterOptions) {
 		lo.SkipSchemaValidation = skipSchemaValidation
+	}
+}
+
+// WithRenderLimits bounds the memory and CPU of rendering the templates.
+func WithRenderLimits(limits *engine.Limits) LinterOption {
+	return func(lo *linterOptions) {
+		lo.RenderLimits = limits
 	}
 }
 
@@ -62,7 +71,8 @@ func RunAll(baseDir string, values map[string]any, namespace string, options ...
 		namespace,
 		values,
 		rules.TemplateLinterKubeVersion(lo.KubeVersion),
-		rules.TemplateLinterSkipSchemaValidation(lo.SkipSchemaValidation))
+		rules.TemplateLinterSkipSchemaValidation(lo.SkipSchemaValidation),
+		rules.TemplateLinterRenderLimits(lo.RenderLimits))
 	rules.Dependencies(&result)
 	rules.Crds(&result)
 

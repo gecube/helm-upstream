@@ -17,11 +17,14 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
+	"runtime/metrics"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -49,7 +52,7 @@ type Limits struct {
 	// and output of one render, including include and tpl.
 	MaxRenderBytes int64
 	// MaxComparisons is the number of element comparisons a single call of
-	// uniq, without or has may make.
+	// uniq, without or has may make, and of keys a single merge may visit.
 	MaxComparisons int64
 	// MaxValueDepth is the deepest nesting of a value that is printed or
 	// serialized.
@@ -59,22 +62,49 @@ type Limits struct {
 	// Timeout ends the render if it runs longer, in addition to any deadline
 	// of the context passed in.
 	Timeout time.Duration
+	// MaxHeapGrowth ends the render when the live heap of the process has grown
+	// by this much since it started. The other limits estimate memory; this one
+	// measures it, so it also stops what the estimates miss. It counts the whole
+	// process, so set it only where nothing else runs next to the render, as in
+	// the CLI.
+	MaxHeapGrowth int64
 }
+
+// LimitsForMemory returns limits for a render that may hold about n bytes.
+// The process as a whole needs more: Go lets the heap grow to twice what is
+// live before it collects garbage.
+func LimitsForMemory(n int64) Limits {
+	return Limits{
+		MaxValueBytes:  n / 16,
+		MaxRenderBytes: n,
+		MaxComparisons: 10_000_000,
+		MaxValueDepth:  1000,
+		MaxOutputBytes: n / 8,
+	}
+}
+
+// DefaultRenderMemory is the memory that DefaultLimits allows.
+const DefaultRenderMemory = 256 << 20
 
 // DefaultLimits returns limits that leave ample room for real charts. Across
 // 23 widely used charts (gitlab, kube-prometheus-stack, airflow, mimir, ...)
 // the largest function result was 1.7 MiB and the largest render total
 // 34 MiB, including parse trees.
 func DefaultLimits() Limits {
-	return Limits{
-		MaxValueBytes:  16 << 20,
-		MaxRenderBytes: 256 << 20,
-		MaxComparisons: 10_000_000,
-		MaxValueDepth:  1000,
-		MaxOutputBytes: 32 << 20,
-		Timeout:        time.Minute,
-	}
+	l := LimitsForMemory(DefaultRenderMemory)
+	l.Timeout = time.Minute
+	return l
 }
+
+// Memory that parsing and serializing take at their peak, per node or
+// document, measured with sigs.k8s.io/yaml and encoding/json. A YAML node can
+// be as short as two bytes of text.
+const (
+	yamlParseNode = 350
+	yamlWriteNode = 700
+	yamlDocument  = 450
+	jsonNode      = 100
+)
 
 // budget tracks one render against its Limits.
 type budget struct {
@@ -87,6 +117,9 @@ type budget struct {
 	// regexps caches compiled patterns for the render: sprig compiles the
 	// pattern on every call, and charts call the same few patterns often.
 	regexps map[string]*compiledRegexp
+
+	// exceeded is set once a limit error was made.
+	exceeded bool
 
 	// stack is reused by the walkers of this render.
 	stack []uintptr
@@ -124,8 +157,16 @@ func (b *budget) writer(w io.Writer) io.Writer {
 }
 
 func (b *budget) errorf(format string, args ...any) error {
+	b.exceeded = true
 	return fmt.Errorf("%w: %s", ErrLimitExceeded, fmt.Sprintf(format, args...))
 }
+
+// limitError keeps ErrLimitExceeded visible to errors.Is where only the text of
+// the original error is left.
+type limitError struct{ err error }
+
+func (e limitError) Error() string   { return e.err.Error() }
+func (e limitError) Unwrap() []error { return []error{e.err, ErrLimitExceeded} }
 
 // charge adds n bytes to the render total.
 func (b *budget) charge(what string, n int64) error {
@@ -140,6 +181,15 @@ func (b *budget) charge(what string, n int64) error {
 func (b *budget) size(what string, n int64) error {
 	if b.l.MaxValueBytes > 0 && (n < 0 || n > b.l.MaxValueBytes) {
 		return b.errorf("%s would build %d bytes, limit is %d", what, n, b.l.MaxValueBytes)
+	}
+	return nil
+}
+
+// work refuses an operation that needs about n bytes while it runs, on top of
+// what the render already holds.
+func (b *budget) work(what string, n int64) error {
+	if m := b.l.MaxRenderBytes; b.limited && m > 0 && (n < 0 || n > m-b.used) {
+		return b.errorf("%s would need about %d bytes, %d of %d are left", what, n, max(m-b.used, 0), m)
 	}
 	return nil
 }
@@ -210,9 +260,28 @@ var errValueCyclic = errors.New("value references itself")
 // reference to a shared value. It refuses cycles, which would recurse
 // forever, and nesting deeper than MaxValueDepth.
 type expandWalker struct {
-	b     *budget
-	left  int64
-	stack []uintptr // maps and slices on the current path
+	b      *budget
+	left   int64
+	stack  []uintptr // maps and slices on the current path
+	format format
+	prefix int64 // what the format writes before each value at this depth
+	nodes  int64
+}
+
+// format describes how a serializer lays out nested values.
+type format struct {
+	indent int64 // bytes written before each value, per level of nesting
+	path   bool  // the keys of all parents are written too, as in TOML tables
+	node   int64 // memory per value while serializing
+}
+
+var formats = map[string]format{
+	"toYaml": {indent: 2, node: yamlWriteNode}, "mustToYaml": {indent: 2, node: yamlWriteNode},
+	"toYamlPretty": {indent: 2, node: yamlWriteNode}, ".YAML": {indent: 2, node: yamlWriteNode},
+	"toJson": {node: jsonNode}, "mustToJson": {node: jsonNode}, "toRawJson": {node: jsonNode}, "mustToRawJson": {node: jsonNode},
+	"toPrettyJson": {indent: 2, node: jsonNode}, "mustToPrettyJson": {indent: 2, node: jsonNode},
+	"toPrettyRawJson": {indent: 2, node: jsonNode}, "mustToPrettyRawJson": {indent: 2, node: jsonNode},
+	"toToml": {indent: 2, path: true, node: yamlWriteNode}, "mustToToml": {indent: 2, path: true, node: yamlWriteNode},
 }
 
 func (b *budget) newWalker() expandWalker {
@@ -248,34 +317,51 @@ func (w *expandWalker) push(p uintptr, depth int) error {
 		}
 	}
 	w.stack = append(w.stack, p)
+	w.prefix += w.format.indent
 	return nil
 }
 
-func (w *expandWalker) pop() { w.stack = w.stack[:len(w.stack)-1] }
+func (w *expandWalker) pop() {
+	w.stack = w.stack[:len(w.stack)-1]
+	w.prefix -= w.format.indent
+}
+
+// node charges one value that prints as n bytes. Shared values are walked once
+// per reference, so without limits a small value can take forever to walk:
+// check the context now and then.
+func (w *expandWalker) node(n int64) error {
+	w.nodes++
+	if w.nodes&4095 == 0 {
+		if err := w.b.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return w.take(n + w.prefix)
+}
 
 // walkAny handles the types template values have in practice without
 // reflection, and falls back to walk for the rest.
 func (w *expandWalker) walkAny(v any, depth int) error {
 	switch x := v.(type) {
 	case nil:
-		return w.take(1)
+		return w.node(1)
 	case string:
-		return w.take(1 + int64(len(x)))
+		return w.node(1 + int64(len(x)))
 	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		return w.take(25) // A list of numbers prints far more than one byte per element
+		return w.node(25) // A list of numbers prints far more than one byte per element
 	case map[string]any:
 		return w.walkMap(x, depth)
 	case common.Values:
 		return w.walkMap(x, depth)
 	case []any:
 		if x == nil {
-			return w.take(1)
+			return w.node(1)
 		}
 		if err := w.push(reflect.ValueOf(x).Pointer()^uintptr(len(x)), depth); err != nil {
 			return err
 		}
 		defer w.pop()
-		if err := w.take(1); err != nil {
+		if err := w.node(1); err != nil {
 			return err
 		}
 		for _, e := range x {
@@ -290,21 +376,27 @@ func (w *expandWalker) walkAny(v any, depth int) error {
 
 func (w *expandWalker) walkMap(m map[string]any, depth int) error {
 	if m == nil {
-		return w.take(1)
+		return w.node(1)
 	}
 	if err := w.push(reflect.ValueOf(m).Pointer(), depth); err != nil {
 		return err
 	}
 	defer w.pop()
-	if err := w.take(1); err != nil {
+	if err := w.node(1); err != nil {
 		return err
 	}
 	for k, e := range m {
 		if err := w.take(1 + int64(len(k))); err != nil {
 			return err
 		}
+		if w.format.path {
+			w.prefix += int64(len(k)) + 3
+		}
 		if err := w.walkAny(e, depth+1); err != nil {
 			return err
+		}
+		if w.format.path {
+			w.prefix -= int64(len(k)) + 3
 		}
 	}
 	return nil
@@ -322,7 +414,7 @@ func (w *expandWalker) walk(v reflect.Value, depth int) error {
 			}
 		}
 	}
-	if err := w.take(1); err != nil {
+	if err := w.node(1); err != nil {
 		return err
 	}
 	switch v.Kind() {
@@ -396,6 +488,66 @@ func (w *expandWalker) children(v reflect.Value, depth int) error {
 	return nil
 }
 
+func asMap(v any) map[string]any {
+	switch m := v.(type) {
+	case map[string]any:
+		return m
+	case common.Values:
+		return m
+	}
+	return nil
+}
+
+// checkMerge walks the maps that merge would visit: those with the same keys
+// in two of its arguments. Merging cannot be interrupted, and can recurse until
+// the stack overflows: two maps that contain themselves, one after 2000 levels
+// and the other after 2001, are merged in four million combinations. Before
+// v1.1.0 mergo also visited shared maps once per reference.
+func (b *budget) checkMerge(what string, args []reflect.Value) error {
+	var maps []map[string]any
+	for _, a := range args {
+		if a.CanInterface() {
+			if m := asMap(a.Interface()); m != nil {
+				maps = append(maps, m)
+			}
+		}
+	}
+	var n int64
+	for i, src := range maps {
+		for _, dst := range maps[:i] {
+			if err := b.walkMerge(what, dst, src, &n, 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (b *budget) walkMerge(what string, dst, src map[string]any, n *int64, depth int) error {
+	if depth > crashDepth {
+		return b.errorf("%s: values are nested deeper than %d", what, crashDepth)
+	}
+	for k, v := range src {
+		*n++
+		if *n&4095 == 0 {
+			if err := b.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if m := b.l.MaxComparisons; b.limited && m > 0 && *n > m {
+			return b.errorf("%s: more than %d keys to merge", what, m)
+		}
+		if s := asMap(v); s != nil {
+			if d := asMap(dst[k]); d != nil {
+				if err := b.walkMerge(what, d, s, n, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // scalar reports whether printing v cannot recurse.
 func scalar(v any) bool {
 	switch v.(type) {
@@ -424,16 +576,25 @@ func (b *budget) checkExpanded(what string, values ...any) error {
 	defer func() { b.stack = w.stack[:0] }()
 	for _, v := range values {
 		if err := w.walkAny(v, 0); err != nil {
-			return b.errorf("%s: %v", what, err)
+			return b.walkError(what, err)
 		}
 	}
 	b.maxExpanded = max(b.maxExpanded, w.used())
 	return nil
 }
 
+// walkError keeps context errors as they are and turns the rest into limit errors.
+func (b *budget) walkError(what string, err error) error {
+	if ctxErr := b.ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return b.errorf("%s: %v", what, err)
+}
+
 // checkExpandedArgs is checkExpanded for call arguments.
 func (b *budget) checkExpandedArgs(what string, args []reflect.Value) (int64, error) {
 	w := b.newWalker()
+	w.format = formats[what]
 	defer func() { b.stack = w.stack[:0] }()
 	for _, a := range args {
 		var err error
@@ -443,8 +604,11 @@ func (b *budget) checkExpandedArgs(what string, args []reflect.Value) (int64, er
 			err = w.walk(a, 0)
 		}
 		if err != nil {
-			return 0, b.errorf("%s: %v", what, err)
+			return 0, b.walkError(what, err)
 		}
+	}
+	if err := b.work(what, mul(w.nodes, w.format.node)); err != nil {
+		return 0, err
 	}
 	n := w.used()
 	b.maxExpanded = max(b.maxExpanded, n)
@@ -506,6 +670,73 @@ var recursive = map[string]bool{
 	"toJson": true, "mustToJson": true, "toPrettyJson": true, "mustToPrettyJson": true, "toRawJson": true, "mustToRawJson": true,
 	"toPrettyRawJson": true, "mustToPrettyRawJson": true, "toYaml": true, "mustToYaml": true, "toYamlPretty": true,
 	"toToml": true, "mustToToml": true, "deepCopy": true, "mustDeepCopy": true,
+	".YAML": true,
+}
+
+// yamlNodes returns at least the number of nodes in a YAML or JSON document.
+func yamlNodes(s string) int64 {
+	n := 1
+	for _, sep := range []string{"\n", ",", ":", "[", "{", "- ", "-\t"} {
+		n += strings.Count(s, sep)
+	}
+	return int64(n)
+}
+
+// decodedSize is the memory of a value decoded from YAML, JSON or TOML, which
+// is a tree of new values.
+func decodedSize(v any) int64 {
+	switch x := v.(type) {
+	case nil:
+		return 0
+	case string:
+		return 16 + int64(len(x))
+	case map[string]any:
+		n := mapSize(len(x), mapStringAny)
+		for k, e := range x {
+			n += int64(len(k)) + decodedSize(e)
+		}
+		return n
+	case []any:
+		n := 24 + 16*int64(cap(x))
+		for _, e := range x {
+			n += decodedSize(e)
+		}
+		return n
+	}
+	return 8
+}
+
+// checkManifests refuses output that would take too much memory to parse.
+// Whoever renders a chart splits every file into documents and parses each.
+func (b *budget) checkManifests(rendered map[string]string) error {
+	if !b.limited {
+		return nil
+	}
+	docs := int64(0)
+	for name, text := range rendered {
+		if strings.HasSuffix(name, "NOTES.txt") {
+			continue
+		}
+		for more := true; more; {
+			var doc string
+			doc, text, more = strings.Cut(text, "\n---")
+			docs++
+			if err := b.work("parsing the output", yamlNodes(doc)*yamlParseNode+docs*yamlDocument); err != nil {
+				return fmt.Errorf("template: %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// argFiles returns the receiver of a method of .Files.
+func argFiles(args []reflect.Value) files {
+	if len(args) > 0 && args[0].CanInterface() {
+		if f, ok := args[0].Interface().(files); ok {
+			return f
+		}
+	}
+	return nil
 }
 
 func argInt(args []reflect.Value, i int) (int64, bool) {
@@ -526,7 +757,8 @@ func argString(args []reflect.Value, i int) (string, bool) {
 	return args[i].String(), true
 }
 
-// before is the CallCheck hook that runs before every template function.
+// before is the CallCheck hook that runs before every template function and
+// method. The name of a method starts with a dot and its receiver comes first.
 // The functions whose result size follows from their arguments are refused
 // before they allocate.
 func (b *budget) before(name string, args []reflect.Value) error {
@@ -551,10 +783,37 @@ func (b *budget) before(name string, args []reflect.Value) error {
 		}
 		return nil
 	}
+	switch name {
+	case "merge", "mustMerge", "mergeOverwrite", "mustMergeOverwrite":
+		return b.checkMerge(name, args)
+	}
 	if !b.limited {
 		return nil
 	}
 	switch name {
+	case ".Get":
+		if path, ok := argString(args, 1); ok {
+			return b.size(name, int64(len(argFiles(args)[path])))
+		}
+	case ".Lines":
+		if path, ok := argString(args, 1); ok {
+			data := argFiles(args)[path]
+			return b.size(name, int64(len(data))+16*int64(bytes.Count(data, []byte("\n"))))
+		}
+	case ".AsConfig", ".AsSecrets":
+		var n int64
+		for _, data := range argFiles(args) {
+			n += int64(len(data))
+		}
+		return b.size(name, n)
+	case "fromYaml", "fromYamlArray", "fromToml":
+		if s, ok := argString(args, 0); ok {
+			return b.work(name, yamlNodes(s)*yamlParseNode)
+		}
+	case "fromJson", "mustFromJson", "fromJsonArray":
+		if s, ok := argString(args, 0); ok {
+			return b.work(name, yamlNodes(s)*jsonNode)
+		}
 	case "until":
 		if n, ok := argInt(args, 0); ok {
 			return b.size(name, mul(max(n, 0), 8))
@@ -665,10 +924,21 @@ func (b *budget) after(name string, args []reflect.Value, result reflect.Value) 
 		}
 	case "unset", "get", "hasKey", "dig", "first", "last", "default", "coalesce", "ternary", "index", "slice":
 		// Return their argument or part of it.
+	case ".GetBytes", ".AsMap":
+		// Return data that is already there.
+	case ".Lines":
+		n = valueSize(result)
+		if path, ok := argString(args, 1); ok {
+			n += int64(len(argFiles(args)[path]))
+		}
 	case "fromJson", "mustFromJson", "fromJsonArray", "fromYaml", "fromYamlArray", "fromToml":
-		// Decoded values take several times the size of their text.
-		if s, ok := argString(args, 0); ok {
-			n = 8 * int64(len(s))
+		if result.CanInterface() {
+			n = decodedSize(result.Interface())
+		}
+	case "lookup":
+		// Its size depends on the cluster, so it only counts for the total.
+		if result.CanInterface() {
+			return b.charge(name, decodedSize(result.Interface()))
 		}
 	case "deepCopy", "mustDeepCopy":
 		w := b.newWalker()
@@ -720,4 +990,47 @@ func (b *budget) chargeParse(what, text string, perCall bool) error {
 		}
 	}
 	return b.charge(what, n)
+}
+
+// heapCheckInterval is how often watchHeap looks.
+const heapCheckInterval = 10 * time.Millisecond
+
+// watchHeap returns a context that is cancelled, with a limit error as the
+// cause, when the live heap grows by more than MaxHeapGrowth. Call stop when
+// the render is done.
+func (b *budget) watchHeap(ctx context.Context) (_ context.Context, stop func()) {
+	if !b.limited || b.l.MaxHeapGrowth <= 0 {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	limit := heapObjects() + b.l.MaxHeapGrowth
+	go func() {
+		wait := time.NewTimer(heapCheckInterval)
+		defer wait.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wait.C:
+			}
+			next := heapCheckInterval
+			if heapObjects() > limit {
+				// This includes garbage. Collect it before deciding.
+				runtime.GC()
+				if heapObjects() > limit {
+					cancel(fmt.Errorf("%w: the render holds more than %d bytes", ErrLimitExceeded, b.l.MaxHeapGrowth))
+					return
+				}
+				next = 10 * heapCheckInterval
+			}
+			wait.Reset(next)
+		}
+	}()
+	return ctx, func() { cancel(nil) }
+}
+
+func heapObjects() int64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	return int64(sample[0].Value.Uint64())
 }

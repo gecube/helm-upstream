@@ -28,6 +28,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
@@ -46,6 +47,13 @@ const defaultBurstLimit = 100
 
 // defaultQPS sets the default QPS value to 0 to use library defaults unless specified
 const defaultQPS = float32(0)
+
+// defaultMaxRenderMemory leaves room for real charts: of 23 widely used ones,
+// the largest needed 34Mi.
+const defaultMaxRenderMemory = "256Mi"
+
+// defaultRenderTimeout is the same as the default of --timeout.
+const defaultRenderTimeout = 5 * time.Minute
 
 // EnvSettings describes all of the environment settings.
 type EnvSettings struct {
@@ -92,6 +100,11 @@ type EnvSettings struct {
 	ColorMode string
 	// ContentCache is the location where cached charts are stored
 	ContentCache string
+	// MaxRenderMemory is about how much memory rendering a chart may take, as a
+	// Kubernetes quantity such as 256Mi. 0 means no limit.
+	MaxRenderMemory string
+	// RenderTimeout is how long rendering a chart may take. 0 means no limit.
+	RenderTimeout time.Duration
 }
 
 func New() *EnvSettings {
@@ -115,6 +128,8 @@ func New() *EnvSettings {
 		BurstLimit:                envIntOr("HELM_BURST_LIMIT", defaultBurstLimit),
 		QPS:                       envFloat32Or("HELM_QPS", defaultQPS),
 		ColorMode:                 envColorMode(),
+		MaxRenderMemory:           envOr("HELM_MAX_RENDER_MEMORY", defaultMaxRenderMemory),
+		RenderTimeout:             envDurationOr("HELM_RENDER_TIMEOUT", defaultRenderTimeout),
 	}
 	env.Debug, _ = strconv.ParseBool(os.Getenv("HELM_DEBUG"))
 
@@ -167,6 +182,8 @@ func (s *EnvSettings) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&s.ContentCache, "content-cache", s.ContentCache, "path to the directory containing cached content (e.g. charts)")
 	fs.IntVar(&s.BurstLimit, "burst-limit", s.BurstLimit, "client-side default throttling limit")
 	fs.Float32Var(&s.QPS, "qps", s.QPS, "queries per second used when communicating with the Kubernetes API, not including bursting")
+	fs.StringVar(&s.MaxRenderMemory, "max-render-memory", s.MaxRenderMemory, "stop rendering a chart that would take more memory than about this much. 0 means no limit")
+	fs.DurationVar(&s.RenderTimeout, "render-timeout", s.RenderTimeout, "stop rendering a chart after this time. 0 means no limit")
 	fs.StringVar(&s.ColorMode, "color", s.ColorMode, "use colored output (never, auto, always)")
 	fs.StringVar(&s.ColorMode, "colour", s.ColorMode, "use colored output (never, auto, always)")
 }
@@ -196,6 +213,14 @@ func envIntOr(name string, def int) int {
 	}
 	envVal := envOr(name, strconv.Itoa(def))
 	ret, err := strconv.Atoi(envVal)
+	if err != nil {
+		return def
+	}
+	return ret
+}
+
+func envDurationOr(name string, def time.Duration) time.Duration {
+	ret, err := time.ParseDuration(envOr(name, def.String()))
 	if err != nil {
 		return def
 	}
@@ -255,6 +280,8 @@ func (s *EnvSettings) EnvVars() map[string]string {
 		"HELM_MAX_HISTORY":       strconv.Itoa(s.MaxHistory),
 		"HELM_BURST_LIMIT":       strconv.Itoa(s.BurstLimit),
 		"HELM_QPS":               strconv.FormatFloat(float64(s.QPS), 'f', 2, 32),
+		"HELM_MAX_RENDER_MEMORY": s.MaxRenderMemory,
+		"HELM_RENDER_TIMEOUT":    s.RenderTimeout.String(),
 
 		// broken, these are populated from helm flags and not kubeconfig.
 		"HELM_KUBECONTEXT":                  s.KubeContext,

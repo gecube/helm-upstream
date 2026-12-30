@@ -333,6 +333,8 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		ctx, cancel = context.WithTimeout(ctx, e.Limits.Timeout)
 		defer cancel()
 	}
+	ctx, stop := b.watchHeap(ctx)
+	defer stop()
 	t := template.New("gotpl")
 	// Refuse to print values that reference themselves (fmt would recurse until
 	// the stack overflows, which kills the process) or that expand beyond the limits.
@@ -380,18 +382,29 @@ func (e Engine) render(ctx context.Context, tpls map[string]renderable) (rendere
 		vals["Template"] = common.Values{"Name": filename, "BasePath": tpls[filename].basePath}
 		var buf strings.Builder
 		if err := t.ExecuteTemplateContext(ctx, b.writer(&buf), filename, vals); err != nil {
+			if cause := context.Cause(ctx); errors.Is(cause, ErrLimitExceeded) {
+				return map[string]string{}, fmt.Errorf("template: %s: %w", filename, cause)
+			}
 			if _, ok := errors.AsType[template.ExecError](err); !ok && (ctx.Err() != nil || errors.Is(err, ErrLimitExceeded)) {
 				// The executor returns context and write errors as they are; say
 				// which file it was.
 				return map[string]string{}, fmt.Errorf("template: %s: %w", filename, err)
 			}
-			return map[string]string{}, reformatExecErrorMsg(filename, err)
+			err = reformatExecErrorMsg(filename, err)
+			if b.exceeded && !errors.Is(err, ErrLimitExceeded) {
+				err = limitError{err}
+			}
+			return map[string]string{}, err
 		}
 
 		// Work around the issue where Go will emit "<no value>" even if Options(missing=zero)
 		// is set. Since missing=error will never get here, we do not need to handle
 		// the Strict case.
 		rendered[filename] = strings.ReplaceAll(buf.String(), "<no value>", "")
+	}
+
+	if err := b.checkManifests(rendered); err != nil {
+		return map[string]string{}, err
 	}
 
 	if StatsHook != nil {

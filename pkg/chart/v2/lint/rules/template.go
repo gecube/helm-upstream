@@ -62,6 +62,12 @@ func TemplateLinterSkipSchemaValidation(skipSchemaValidation bool) TemplateLinte
 	}
 }
 
+func TemplateLinterRenderLimits(limits *engine.Limits) TemplateLinterOption {
+	return func(tl *templateLinter) {
+		tl.renderLimits = limits
+	}
+}
+
 func newTemplateLinter(linter *support.Linter, namespace string, values map[string]any, options ...TemplateLinterOption) templateLinter {
 	result := templateLinter{
 		linter:    linter,
@@ -82,6 +88,7 @@ type templateLinter struct {
 	namespace            string
 	kubeVersion          *common.KubeVersion
 	skipSchemaValidation bool
+	renderLimits         *engine.Limits
 }
 
 func (t *templateLinter) Lint() {
@@ -135,6 +142,7 @@ func (t *templateLinter) Lint() {
 	}
 	var e engine.Engine
 	e.LintMode = true
+	e.Limits = t.renderLimits
 	renderedContentMap, err := e.RenderWithContext(context.Background(), chart, valuesToRender)
 
 	renderOk := t.linter.RunLinterRule(support.ErrorSev, templatesDir, err)
